@@ -1,0 +1,13 @@
+# 程序按下列顺序创建每批目录。事件仅为可选输入，无默认事件。
+version: 1
+events:
+  ts: 唐山
+  xa: 西安
+  xz: 徐州
+stages:
+  - 00_prepare
+  - 01_sampling
+  - 02_codebook
+  - 03_extraction
+  - 04_evaluation
+  - 05_full

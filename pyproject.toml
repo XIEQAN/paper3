@@ -5,29 +5,43 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "opinion-morality-simulation"
 version = "0.1.0"
-description = "Agent-based simulation of moral conviction and public opinion dynamics"
+description = "Traceable preparation, sampling and evaluation-target extraction for Zhihu comments"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+  "jsonschema>=4.20",
+  "lxml>=5",
+  "numpy>=1.26",
+  "openpyxl>=3.1",
+  "pandas>=2.2",
+  "pyarrow>=16",
+  "pyyaml>=6",
+  "scikit-learn>=1.4",
+]
 
 [project.optional-dependencies]
-analysis = ["jupyterlab", "matplotlib", "numpy", "openpyxl>=3.1", "pandas", "seaborn"]
+analysis = ["jupyterlab", "matplotlib", "seaborn"]
+
+[dependency-groups]
 dev = [
   "mypy",
   "pre-commit",
   "pytest",
   "pytest-cov",
   "ruff",
+  "types-PyYAML",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
+cache_dir = ".cache/pytest"
 addopts = "-ra --strict-markers"
 testpaths = ["tests"]
 
 [tool.coverage.run]
+data_file = ".cache/.coverage"
 branch = true
 source = ["opinion_morality"]
 
@@ -37,6 +51,7 @@ skip_covered = true
 fail_under = 80
 
 [tool.ruff]
+cache-dir = ".cache/ruff"
 line-length = 100
 target-version = "py311"
 
@@ -44,6 +59,6 @@ target-version = "py311"
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
+cache_dir = ".cache/mypy"
 python_version = "3.11"
 strict = true
-packages = ["opinion_morality"]

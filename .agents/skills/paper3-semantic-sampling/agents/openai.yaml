@@ -1,0 +1,4 @@
+interface:
+  display_name: "语义抽样与留出"
+  short_description: "从单事件清洗语料规划语义覆盖候选，检查入样依据与评估隔离"
+  default_prompt: "请使用 $paper3-semantic-sampling 检查单事件候选抽样方案和独立测试集边界，列出已定参数和待定项。"

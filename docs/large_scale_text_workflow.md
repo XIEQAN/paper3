@@ -172,20 +172,7 @@ LLM费用须按实际模型的 tokenizer 和价格估算：
 
 ## 6. 对应到本项目目录
 
-项目按以下目录组织数据、脚本和运行产物。
-
-```text
-data/raw/                            # 唐山、西安和徐州原始工作簿
-data/interim/                        # 规范化评论、来源映射、可核验关系
-data/processed/                      # 经验证标签与评论树分析记录
-notebooks/                           # 基础练习与小样本探索
-scripts/                             # 后续转换、检查、标注和聚合入口
-src/opinion_morality/                 # 后续稳定可复用逻辑
-configs/                             # 已确定的事件映射与运行参数
-outputs/runs/                        # 批次产物与核验证据
-outputs/logs/                        # 后续任务状态、失败与运行日志
-outputs/figures/ 与 outputs/tables/   # 后续程序生成的分析产物
-```
+路径与阶段交接统一见[当前工作流](工作流.md)。教学示例中的旧产物名不作为运行入口。
 
 ## 7. 第一节实操准备
 

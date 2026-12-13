@@ -1,0 +1,4 @@
+interface:
+  display_name: "阶段结果报告"
+  short_description: "从已核验的批次产物撰写带证据路径、局限和下一步的研究报告"
+  default_prompt: "请使用 $paper3-results-report 从已核验的运行记录整理阶段报告，区分结果、局限和待决定事项。"

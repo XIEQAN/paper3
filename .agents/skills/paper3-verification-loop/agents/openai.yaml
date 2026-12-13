@@ -1,0 +1,4 @@
+interface:
+  display_name: "代码与配置核验"
+  short_description: "检查知乎处理代码、运行配置、自动化测试及实际输出是否一致"
+  default_prompt: "请使用 $paper3-verification-loop 核对本次脚本或配置修改及其实际产物，列出失败与未验证范围。"

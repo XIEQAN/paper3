@@ -1,17 +1,23 @@
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.11
+  - repo: local
     hooks:
       - id: ruff-check
-        args: [--fix]
+        name: Ruff lint (uv.lock)
+        entry: uv run --locked ruff check
+        language: system
+        types_or: [python, pyi]
       - id: ruff-format
+        name: Ruff format (uv.lock)
+        entry: uv run --locked ruff format --check
+        language: system
+        types_or: [python, pyi]
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
       - id: check-added-large-files
+        exclude: ^uv[.]lock$
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
       - id: end-of-file-fixer
       - id: trailing-whitespace
-

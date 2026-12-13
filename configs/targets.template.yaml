@@ -1,0 +1,33 @@
+# 初始化时复制到 configs/experiments/<event>/<run_id>.yaml，空项表示待确认。
+event: null
+run_id: null
+input:
+  source_manifest: configs/raw.sha256
+  selection: null
+  cleaning_version: null
+  relation_rules: null
+sampling:
+  embedding_model: null
+  revision: null
+  clustering: null
+  seed: null
+  quotas: null
+  candidate_count: null
+reference:
+  split_version: null
+  holdout_size: null
+  counted_in_candidates: null
+  codebook_version: null
+  cases_version: null
+  event_profile_version: null
+extraction:
+  provider: null
+  model: null
+  revision: null
+  parameters: null
+  prompt_version: null
+  schema_version: null
+  context_conditions: null
+evaluation:
+  matching_rules: null
+  acceptance_criteria: null

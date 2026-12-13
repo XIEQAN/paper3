@@ -1,0 +1,4 @@
+interface:
+  display_name: "评论处理排错"
+  short_description: "定位评论处理中的丢行、错连、文本变形、模型失败和断点续跑异常"
+  default_prompt: "请使用 $paper3-bug-detective 定位批次对账差异的首个发生位置，并用合成样例复现。"

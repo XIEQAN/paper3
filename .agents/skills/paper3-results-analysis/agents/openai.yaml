@@ -1,0 +1,4 @@
+interface:
+  display_name: "标注结果核验"
+  short_description: "按同一批次和独立人工参考对照抽取条件、证据跨度与失败分布"
+  default_prompt: "请使用 $paper3-results-analysis 检查该批次是否具备可比较条件，再汇总覆盖、错误和复核情况。"

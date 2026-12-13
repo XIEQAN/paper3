@@ -1,48 +1,69 @@
-# Python
+# Python environments and developer caches
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.cache/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
 build/
 dist/
-
-# Virtual environments and local secrets
-.venv/
-venv/
-.env
-
-# Editors and operating systems
+.ipynb_checkpoints/
+.playwright-cli/
+output/playwright/
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
 
-# Jupyter
-.ipynb_checkpoints/
-.playwright-cli/
-output/playwright/
+# Local credentials, local configuration and weights
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.local.yaml
+*.local.yml
+.local/
+models/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.gguf
+*.bin
 
-# Data: keep directory placeholders and documentation only
-data/raw/*
-!data/raw/.gitkeep
-data/interim/*
-!data/interim/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
-data/external/*
-!data/external/.gitkeep
-
-# Generated outputs
-outputs/runs/*
-!outputs/runs/.gitkeep
-outputs/figures/*
-!outputs/figures/.gitkeep
-outputs/tables/*
-!outputs/tables/.gitkeep
-outputs/logs/*
-!outputs/logs/.gitkeep
-
+# Keep only layout markers. Never add raw rows, reference cases or run artifacts.
+/data/*
+!/data/raw/
+!/data/external/
+!/data/interim/
+!/data/processed/
+!/data/reference/
+/data/*/*
+!/data/*/.gitkeep
+/outputs/*
+!/outputs/README.md
+!/outputs/runs/
+/outputs/runs/*
+!/outputs/runs/.gitkeep
+/configs/experiments/*
+!/configs/experiments/.gitkeep
+*.xlsx
+*.xls
+*.csv
+*.parquet
+*.jsonl
+*.log
+*.npy
+*.npz
+*.sqlite*
+*.duckdb
+/notebooks/*
+!/notebooks/.gitkeep
+*.ipynb

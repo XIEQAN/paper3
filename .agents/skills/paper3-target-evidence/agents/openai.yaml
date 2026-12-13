@@ -1,0 +1,4 @@
+interface:
+  display_name: "评价对象与原文证据"
+  short_description: "逐对象核验评价片段、作者立场、指代依据、文本版本及上下文使用"
+  default_prompt: "请使用 $paper3-target-evidence 逐个核对焦点评论的对象指称、评价片段、语境依据和复核状态。"
