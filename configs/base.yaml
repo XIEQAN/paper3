@@ -1,0 +1,14 @@
+# 通用项目配置模板。确定研究设计后再添加具体参数。
+project:
+  name: paper3_智能体模拟与舆论道德
+  random_seed: 42
+
+paths:
+  raw_data: data/raw
+  interim_data: data/interim
+  processed_data: data/processed
+  outputs: outputs
+
+run:
+  name: template
+  notes: ""
