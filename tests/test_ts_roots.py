@@ -20,6 +20,7 @@ PRIOR = Path("scripts/targets/deduplicate_ts_replies.py")
 PROFILE = Path("scripts/targets/profile_ts_texts.py")
 CLEAN = Path("scripts/targets/clean_ts_texts.py")
 ELIGIBILITY = Path("scripts/targets/prepare_ts_eligibility.py")
+CONTEXT = Path("scripts/targets/profile_ts_context.py")
 BASE = {
     "contentId": "000123456789012345678901",
     "comment_id": "0002",
@@ -114,15 +115,25 @@ def test_unmatched_root_and_reply_fail(tmp_path):
 
 
 def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
-    for path in (TEMPLATE, WORKFLOW, PRIOR, SCRIPT, PROFILE, CLEAN, ELIGIBILITY, Path("uv.lock")):
+    for path in (
+        TEMPLATE,
+        WORKFLOW,
+        PRIOR,
+        SCRIPT,
+        PROFILE,
+        CLEAN,
+        ELIGIBILITY,
+        CONTEXT,
+        Path("uv.lock"),
+    ):
         (tmp_path / path).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / path, tmp_path / path)
     save(tmp_path, PRIMARY, [A, B, BASE | {"comment_id": "003"}])
     save(tmp_path, REFERENCE, [A])
     posts = "data/raw/ts/tangshan_zhuihu_question_table.xlsx"
     book = Workbook()
-    book.active.append(["title", "id", "answerId", "type"])
-    book.active.append(["X", "0001", BASE["contentId"], "answer"])
+    book.active.append(["title", "id", "answerId", "type", "content"])
+    book.active.append(["X", "0001", BASE["contentId"], "answer", "示例"])
     book.save(tmp_path / posts)
     (tmp_path / SOURCES).write_text(
         "".join(f"{sha256(tmp_path / p)}  {p}\n" for p in [PRIMARY[0], REFERENCE[0], posts]),
@@ -181,6 +192,34 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     eligible = json.loads(path.read_text(encoding="utf-8"))
     assert eligible["status"] == "verified" and eligible["counts"]["all"]["eligible"] == 4
     assert subprocess.run(scope, cwd=tmp_path, check=False).returncode != 0
+    context = [
+        sys.executable,
+        str(tmp_path / CONTEXT),
+        "--eligibility-run-id",
+        "scope",
+        "--run-id",
+        "context",
+    ]
+    subprocess.run(context, cwd=tmp_path, check=True)
+    audit = tmp_path / "outputs/runs/ts/context/00_prepare/context.json"
+    info = json.loads(audit.read_text(encoding="utf-8"))
+    assert info["status"] == "verified"
+    assert info["counts"]["all"]["state"] == {"missing_target": 2}
+    assert info["counts"]["posts"]["answer"]["posts"] == 1
+    assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "direct"
+    subprocess.run([*context, "--empty-target-is-root"], cwd=tmp_path, check=True)
+    direct = tmp_path / "outputs/runs/ts/direct/00_prepare/context.json"
+    totals = json.loads(direct.read_text(encoding="utf-8"))["counts"]["all"]
+    assert totals["confirmed"] == totals["reached"] == 2 and totals["single"] == 0
+    data = pq.read_table(tmp_path / "data/interim/ts/direct/context.parquet").to_pylist()
+    for row in data:
+        expected = row["root_record_id"] if row["level"] == "reply" else None
+        assert row["confirmed_parent_id"] == expected
+    (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
+    context[-1] = "bad_scope"
+    assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "data/interim/ts/bad_scope").exists()
     (tmp_path / "data/processed/ts/texts/comments.parquet").write_bytes(b"mismatch")
     scope[-1] = "bad_clean"
     assert subprocess.run(scope, cwd=tmp_path, check=False).returncode != 0

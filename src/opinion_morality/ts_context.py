@@ -1,0 +1,487 @@
+"""Audit observable Tangshan context. No inferred edge is a verified parent link."""
+
+# ruff: noqa: RUF001 -- Chinese punctuation in the report.
+
+import re
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime
+from math import ceil
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from openpyxl import load_workbook  # type: ignore[import-untyped]
+
+Row = dict[str, Any]
+COLUMNS = [
+    "record_id",
+    "level",
+    "contentId",
+    "content_type",
+    "comment_id",
+    "root_record_id",
+    "is_placeholder",
+    "author_id",
+    "reply_to_author_id",
+]
+FILES = ("context.parquet", "post_coverage.parquet")
+STATES = {
+    "missing_target": "未记录被回复作者 ID",
+    "no_match": "同根内未见该作者的其他记录",
+    "later_only": "该作者只在之后出现",
+    "uncertain_time": "同刻或时间缺失影响唯一性",
+    "multiple": "多个更早候选",
+    "single_root": "唯一更早候选为根评论",
+    "single_reply": "唯一更早候选为另一条回复",
+}
+
+
+def posts(path: Path, wanted: dict[str, str]) -> dict[str, Row]:
+    """Keep coordinates and diagnostics, not copies of post bodies."""
+    result: dict[str, Row] = {}
+    with closing(load_workbook(path, read_only=True, data_only=False)) as book:
+        rows = book.active.iter_rows(max_col=5, values_only=True)
+        if next(rows) != ("title", "id", "answerId", "type", "content"):
+            raise ValueError("Unexpected post columns")
+        for pos, (title, item, answer, kind, content) in enumerate(rows, 2):
+            key = answer if kind == "answer" else item
+            if key not in wanted:
+                continue
+            if key in result or wanted[key] != kind:
+                raise ValueError("Duplicate post or wrong post type")
+            body = content or ""
+            result[key] = {
+                "contentId": key,
+                "content_type": kind,
+                "sheet": book.active.title,
+                "post_row": pos,
+                "title_chars": len(title or ""),
+                "has_title": bool((title or "").strip()),
+                "body_chars": len(body),
+                "has_body": bool(body.strip()),
+                "at_excel_limit": len(body) >= 32767,
+                "has_url": bool(re.search(r"(?i)https?://|www\.", body)),
+                "has_entity": bool(re.search(r"&(?:#\d+|#[xX][\da-fA-F]+|[A-Za-z]\w*);", body)),
+                "has_tag": bool(re.search(r"</?[a-zA-Z][^<>]*>", body)),
+            }
+    if result.keys() != wanted.keys():
+        raise ValueError("Missing post")
+    return result
+
+
+def load_nodes(sources: dict[str, Path]) -> list[Row]:
+    rows: list[Row] = pq.read_table(sources["comments"], columns=COLUMNS).to_pylist()
+    ids = {r["record_id"]: r for r in rows}
+    if len(ids) != len(rows) or not rows or any(not isinstance(i, str) or not i for i in ids):
+        raise ValueError("Bad node IDs")
+    if [r["record_id"] for r in rows if not r["is_placeholder"]] != pq.read_table(
+        sources["eligible"]
+    )["record_id"].to_pylist():
+        raise ValueError("Eligibility mismatch")
+    pending = set(ids)
+    for level, time, author in (
+        ("root", "created_time", "comment_author_id"),
+        ("reply", "child_created_time", "child_author_id"),
+    ):
+        columns = ["record_id", "contentId", "comment_id", time, author]
+        if level == "reply":
+            columns.extend(["child_reply_to_author_id", "child_reply_to_author_name"])
+        for src in pq.read_table(sources[level], columns=columns).to_pylist():
+            rid = src["record_id"]
+            r = ids[rid]
+            if (
+                rid not in pending
+                or r["level"] != level
+                or r["author_id"] != src[author]
+                or r["reply_to_author_id"] != src.get("child_reply_to_author_id")
+                or any(r[k] != src[k] for k in ("contentId", "comment_id"))
+            ):
+                raise ValueError("Node and source mismatch")
+            pending.remove(rid)
+            r["time"] = src[time]
+            r["has_target_name"] = bool(src.get("child_reply_to_author_name"))
+    if pending:
+        raise ValueError("Missing source records")
+    return rows
+
+
+def classify(earlier: list[str], root: str, unknown: int, later: int) -> str:
+    if len(earlier) > 1:
+        return "multiple"
+    if unknown:
+        return "uncertain_time"
+    if earlier:
+        return "single_root" if earlier == [root] else "single_reply"
+    return "later_only" if later else "no_match"
+
+
+def audit(nodes: list[Row], *, empty_target_is_root: bool = False) -> list[Row]:
+    """Compare same-discussion author matches; ties never establish temporal priority."""
+    index = {r["record_id"]: r for r in nodes}
+    by_author: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    threads: dict[str, list[Row]] = defaultdict(list)
+    for r in nodes:
+        root_id = r["root_record_id"]
+        root = index[root_id]
+        if (
+            root["level"] != "root"
+            or (r["record_id"] == root_id) != (r["level"] == "root")
+            or any(r[k] != root[k] for k in ("contentId", "comment_id", "content_type"))
+        ):
+            raise ValueError("Bad discussion link")
+        if r["author_id"]:
+            by_author[root_id, r["author_id"]].append(r)
+        threads[root_id].append(r)
+    result: dict[str, Row] = {}
+    for root_id, group in threads.items():
+        root = index[root_id]
+        for r in sorted(group, key=lambda n: n["time"] or datetime.max):
+            rid = r["record_id"]
+            target = r["reply_to_author_id"]
+            earlier: list[str] = []
+            tied = unknown = later = 0
+            state = relation = "root"
+            only_root = False
+            if rid != root_id:
+                only_root = bool(
+                    r["time"]
+                    and root["time"]
+                    and root["time"] < r["time"]
+                    and all(
+                        n["time"] and n["time"] > r["time"]
+                        for n in group
+                        if n is not r and n is not root
+                    )
+                )
+                if not target:
+                    relation = "missing_target"
+                    state = "direct_root" if empty_target_is_root else "missing_target"
+                else:
+                    if not root["author_id"]:
+                        relation = "missing_root_author"
+                    else:
+                        relation = "root_author" if target == root["author_id"] else "other_author"
+                    for other in by_author.get((root_id, target), []):
+                        if other is r:
+                            continue
+                        if not r["time"] or not other["time"]:
+                            unknown += 1
+                        elif other["time"] == r["time"]:
+                            tied += 1
+                        elif other["time"] < r["time"]:
+                            earlier.append(other["record_id"])
+                        else:
+                            later += 1
+                    state = classify(earlier, root_id, unknown + tied, later)
+            path: list[str] = []
+            stop = state
+            if state == "direct_root":
+                path = [root_id]
+                stop = "root"
+            elif state in ("single_root", "single_reply"):
+                prev = result[earlier[0]]
+                path = [earlier[0], *prev["upstream_ids"]]
+                stop = prev["stop"]
+            result[rid] = {
+                **{k: r[k] for k in COLUMNS if k not in ("author_id", "reply_to_author_id")},
+                "root_placeholder": root["is_placeholder"],
+                "author_missing": not r["author_id"],
+                "time_missing": r["time"] is None,
+                "has_target_name": r["has_target_name"],
+                "target_relation": relation,
+                "only_root_before": only_root,
+                "earlier_ids": earlier,
+                "same_time": tied,
+                "unknown_time": unknown,
+                "later": later,
+                "state": state,
+                "upstream_ids": path,
+                "stop": stop,
+                "upstream_placeholder": any(index[i]["is_placeholder"] for i in path),
+            }
+            if empty_target_is_root:
+                result[rid]["confirmed_parent_id"] = root_id if state == "direct_root" else None
+    return [result[n["record_id"]] for n in nodes]
+
+
+def post_stats(group: list[Row]) -> Row:
+    lengths = sorted(p["body_chars"] for p in group if p["has_body"])
+    return {
+        "posts": len(group),
+        "blank_title": sum(not p["has_title"] for p in group),
+        "blank_body": len(group) - len(lengths),
+        "p50": lengths[ceil(0.5 * len(lengths)) - 1] if lengths else None,
+        "p95": lengths[ceil(0.95 * len(lengths)) - 1] if lengths else None,
+        "max": max(lengths, default=None),
+        **{f"over_{n}": sum(x > n for x in lengths) for n in (2000, 5000)},
+        **{
+            key: sum(p[key] for p in group)
+            for key in ("at_excel_limit", "has_url", "has_entity", "has_tag")
+        },
+    }
+
+
+def summarize(rows: list[Row], by_post: dict[str, Row]) -> Row:
+    replies = [r for r in rows if r["level"] == "reply"]
+    singles = [r for r in replies if r["state"] in ("single_reply", "single_root")]
+    complete = [r for r in replies if r["stop"] == "root"]
+    missing = [r for r in replies if r["target_relation"] == "missing_target"]
+    partial = [r for r in singles if r["stop"] != "root"]
+    stats: Row = {
+        "nodes": len(rows),
+        "roots": len(rows) - len(replies),
+        "replies": len(replies),
+        "threads": len({r["root_record_id"] for r in replies}),
+        "threads_other": len(
+            {r["root_record_id"] for r in replies if r["target_relation"] == "other_author"}
+        ),
+        "root_placeholder": sum(r["root_placeholder"] for r in replies),
+        "blank_title": sum(not by_post[r["contentId"]]["has_title"] for r in rows),
+        "blank_body": sum(not by_post[r["contentId"]]["has_body"] for r in rows),
+        "long_body": sum(by_post[r["contentId"]]["body_chars"] > 2000 for r in rows),
+        "time_missing": sum(r["time_missing"] for r in rows),
+        "author_missing": sum(r["author_missing"] for r in rows),
+        "relation": dict(Counter(r["target_relation"] for r in replies)),
+        "state": dict(Counter(r["state"] for r in replies)),
+        "name_only": sum(r["has_target_name"] for r in missing),
+        "missing_only_root_before": sum(r["only_root_before"] for r in missing),
+        "tied": sum(r["same_time"] > 0 for r in replies),
+        "unknown": sum(r["unknown_time"] > 0 for r in replies),
+        "single": len(singles),
+        "reached": len(complete),
+        "partial": len(partial),
+        "depths_to_root": dict(Counter(str(len(r["upstream_ids"])) for r in complete)),
+        "partial_stop": dict(Counter(r["stop"] for r in partial)),
+        "via_placeholder": sum(r["upstream_placeholder"] for r in replies),
+        "complete_text": sum(not r["upstream_placeholder"] for r in complete),
+        "complete_with_post": sum(
+            not r["upstream_placeholder"] and by_post[r["contentId"]]["has_body"] for r in complete
+        ),
+    }
+    if rows and "confirmed_parent_id" in rows[0]:
+        direct = [r for r in replies if r["confirmed_parent_id"] is not None]
+        stats.update(
+            confirmed=len(direct),
+            inferred_reached=len(complete) - len(direct),
+            direct_blank_root=sum(r["root_placeholder"] for r in direct),
+            direct_threads=len({r["root_record_id"] for r in direct}),
+            unresolved=len(replies) - len(direct) - len(singles),
+        )
+    return stats
+
+
+def export(sources: dict[str, Path], folder: Path, *, empty_target_is_root: bool = False) -> Row:
+    nodes = load_nodes(sources)
+    by_post = posts(sources["posts"], {r["contentId"]: r["content_type"] for r in nodes})
+    if any(by_post[r["contentId"]]["content_type"] != r["content_type"] for r in nodes):
+        raise ValueError("Inconsistent post type")
+    rows = audit(nodes, empty_target_is_root=empty_target_is_root)
+    table = pa.Table.from_pylist(rows)
+    if empty_target_is_root:
+        key = "confirmed_parent_id"
+        table = table.set_column(table.column_names.index(key), key, table[key].cast(pa.string()))
+    for key in ("earlier_ids", "upstream_ids"):
+        table = table.set_column(
+            table.column_names.index(key),
+            key,
+            pa.array([r[key] for r in rows], type=pa.list_(pa.string())),
+        )
+    post_rows = list(by_post.values())
+    for name, data in zip(FILES, (table, pa.Table.from_pylist(post_rows)), strict=True):
+        path = folder / name
+        pq.write_table(data, path)
+        if not pq.read_table(path).equals(data):
+            raise ValueError("Context readback mismatch")
+    stats = {
+        k: post_stats([p for p in post_rows if k == "all" or p["content_type"] == k])
+        for k in ("answer", "article", "zvideo", "all")
+    }
+    summary: Row = {
+        "posts": stats,
+        "all": summarize(rows, by_post),
+        "eligible": summarize([r for r in rows if not r["is_placeholder"]], by_post),
+    }
+    if empty_target_is_root:
+        summary["empty_target_is_root"] = True
+    return summary
+
+
+def markdown(stats: Row) -> str:
+    """Keep the report free of user-identifying text."""
+    all_rows, eligible = stats["all"], stats["eligible"]
+    current = stats.get("empty_target_is_root", False)
+    lines = [
+        "# 唐山打人事件 · 标注上下文可恢复性",
+        "",
+        "按焦点记录各计一次。非占位列只限制焦点，回溯时保留全部节点。"
+        + (
+            "按用户确认的唐山规则，回复的被回复作者 ID 为空时，直接父评论为根评论。"
+            "其余父评论匹配均为推断。"
+            if current
+            else "所有候选均依据当前导出记录推断，尚未证实具体的直接父评论。"
+        ),
+        "",
+        "## 原帖文本",
+        "",
+        "只计有评论的原帖，每帖一次。正文长度按原字段 Unicode 码点计，"
+        "分位数对非空白正文按最近秩计算。2,000 和 5,000 字符仅用于描述长度。",
+        "",
+        "| 类型 | 原帖 | 标题空 | 正文空 | P50 | P95 | 最长 | >2,000 | >5,000 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, label in (
+        ("answer", "回答"),
+        ("article", "文章"),
+        ("zvideo", "视频"),
+        ("all", "合计"),
+    ):
+        p = stats["posts"][key]
+        names = (
+            "posts",
+            "blank_title",
+            "blank_body",
+            "p50",
+            "p95",
+            "max",
+            "over_2000",
+            "over_5000",
+        )
+        values = ["—" if p[k] is None else f"{p[k]:,}" for k in names]
+        lines.append(f"| {label} | " + " | ".join(values) + " |")
+    p = stats["posts"]["all"]
+    lines += [
+        "",
+        f"正文含网址前缀 {p['has_url']:,} 条，含实体写法 {p['has_entity']:,} 条，"
+        f"含标签样式 {p['has_tag']:,} 条，长度达到 32,767 的有 {p['at_excel_limit']:,} 条。"
+        "这些特征可重叠。视频文字只代表导出字段。非空无法保证全文完整。",
+        "",
+        "## 焦点与根讨论",
+    ]
+
+    def section(items: dict[str, str], field: str = "") -> None:
+        lines.extend(["", "| 项目 | 全量 | 非占位 |", "| --- | ---: | ---: |"])
+        a, b = (s[field] if field else s for s in (all_rows, eligible))
+        for key, label in items.items():
+            lines.append(f"| {label} | {a.get(key, 0):,} | {b.get(key, 0):,} |")
+
+    section(
+        {
+            "nodes": "全部焦点",
+            "roots": "根评论",
+            "replies": "回复",
+            "threads": "这些回复涉及的根讨论数",
+            "threads_other": "其中至少一次指向其他作者的根讨论数",
+            "blank_title": "所属原帖标题空",
+            "blank_body": "所属原帖正文空",
+            "long_body": "所属原帖正文超过 2,000 字符",
+            "root_placeholder": "根评论为占位的回复",
+            "time_missing": "焦点时间缺失",
+            "author_missing": "焦点作者 ID 缺失",
+        }
+    )
+    if current:
+        lines += [
+            "",
+            "## 直接父评论的证据",
+            "",
+            "仅依据回复记录的 child_reply_to_author_id 是否为空判断一级回复。"
+            "保留原字段，confirmed_parent_id 只填入已确认的根记录 ID。"
+            "被回复作者 ID 有值的记录仍按作者与时间找候选。",
+        ]
+        section(
+            {
+                "confirmed": "一级回复，父评论确定为根评论",
+                "single": "直接父评论只有推断候选一条",
+                "unresolved": "直接父评论无唯一候选",
+            }
+        )
+        section(
+            {
+                "direct_threads": "一级回复涉及的根讨论数",
+                "direct_blank_root": "一级回复中根评论正文占位",
+            }
+        )
+    lines += ["", "## 被回复作者与根作者", "", "以下均按回复计。作者相同也可能回应其后续发言。"]
+    section(
+        {
+            "root_author": "与根作者相同",
+            "other_author": "与根作者不同",
+            "missing_root_author": "有被回复作者但根作者 ID 缺失",
+            "missing_target": "被回复作者 ID 缺失",
+        },
+        "relation",
+    )
+    lines += [
+        "",
+        "## 父评论已确定与候选情况" if current else "## 直接父评论候选",
+        "",
+        "在同一根讨论内按被回复作者 ID 查找严格早于焦点的发言，排除自身。"
+        "同刻和未知时间不打破并列。已找到多个更早候选时归入多候选。"
+        "不以昵称、行序或时间最近代替证据。",
+    ]
+    states = dict(STATES)
+    if current:
+        del states["missing_target"]
+        states = {"direct_root": "一级回复，按空 ID 规则确定", **states}
+    section(states, "state")
+    lines += ["", "下表为交叉检查，不能与上表相加。"]
+    section(
+        {
+            "name_only": "缺被回复作者 ID 但有展示名",
+            "missing_only_root_before": "缺被回复作者 ID 且此前只见根评论，无同刻其他回复",
+            "tied": "同作者存在同刻记录",
+            "unknown": "同作者时间不可比较",
+        }
+    )
+    lines += [
+        "",
+        "## 上游候选链",
+        "",
+        (
+            "一级回复直接到根。其余按唯一候选逐级回溯，遇到缺失或歧义停止。"
+            "只要路径中存在推断，就不能当作已证实的整条链。"
+            if current
+            else "从焦点沿唯一候选逐级回溯，遇到缺失、歧义即停止。到根只表示候选链在导出表中连通。"
+        ),
+    ]
+    section(
+        {
+            **(
+                {
+                    "confirmed": "直接到根，按用户规则确定",
+                    "inferred_reached": "可到根，路径中含推断",
+                    "reached": "合计可到根（确定及含推断）",
+                }
+                if current
+                else {"single": "第一步有唯一候选", "reached": "沿唯一候选到根（含一步到根）"}
+            ),
+            "partial": "有唯一候选但回溯中断",
+            "via_placeholder": "回溯中遇到占位节点",
+            "complete_text": "到根且所有上游节点均非占位",
+            "complete_with_post": "其中原帖正文也非空",
+        }
+    )
+    depths = sorted(set(all_rows["depths_to_root"]), key=int)
+    if depths:
+        section({d: f"{d} 步到根" for d in depths}, "depths_to_root")
+    if all_rows["partial_stop"]:
+        section(
+            {k: f"中断于{v}" for k, v in STATES.items() if k in all_rows["partial_stop"]},
+            "partial_stop",
+        )
+    lines += [
+        "",
+        "## 标注使用建议",
+        "",
+        "人工和模型共用焦点、原帖、根讨论及同版事件背景。标明正文缺失和占位。"
+        "候选链供核查，未经确认不放入已证实父评论字段。"
+        "证据取自焦点评论。同根背景不代表作者评价对象。",
+        "",
+        "逐条核查时以 context.parquet 的 record_id 回查清洗表和分层来源表，"
+        "以 contentId 连接 post_coverage.parquet 的工作表和原帖行号。"
+        "未建正式树、抽样或标注。",
+        "",
+    ]
+    return "\n".join(lines)
