@@ -142,6 +142,39 @@
 | `replies.parquet` | 原始 22 列、`occurrence_count`、`duplicate_count` | 保留字段原值。出现次数只计汇总表，额外重复次数为出现次数减 1。 |
 | `reply_sources.parquet` | `source_file`、`sheet`、`excel_row`、`counted` | 项目相对路径、工作表名、从 1 开始的 Excel 行号、是否计入出现次数。每个回复来源坐标一行。 |
 
+### 唐山焦点评论原文摸底
+
+[`text_features.parquet` 的生成入口](../scripts/README.md#唐山焦点评论原文摸底)固定两批版本。用 `level` 选择来源，再按文本型 `record_id` 一对一回查原文、一对多回查来源坐标。根评论（`root`）取 `roots.comment_content` 和 `root_sources`，回复（`reply`）取 `replies.child_content` 和 `reply_sources`。按焦点记录计数，不在来源表展开后统计。
+
+| 字段 | 说明 |
+| --- | --- |
+| `raw_len`、`nonspace_len`、`han_len` | 原文 Unicode 码点数、非空白码点数、跳过本批方括号表情候选与 `[图片]` 后的汉字数。缺失值长度按 0 计，缺失状态另列。只作计数，均不生成清洗正文或证据坐标。 |
+| `shape` | 每条原文仅归入一种形态。缺失、空串、纯空白、占位词、图片标记、纯表情、数字标点符号等分列。形态不决定有无评价对象。 |
+| 布尔字段 | 可重叠。含 `short`（非空白长度 1–5）、`tag_han`（含方括号表情候选且标记外有汉字）、`url_space`（网址前缀后有空白）等。全部释义见[统计代码](../src/opinion_morality/ts_text_profile.py)中的 `FLAGS` 和 `SHAPES`。 |
+
+同文统计按未改动的非缺失原文比较，组内全部记录含首次出现。合计跨根评论与回复重新分组。表情词表是本批探索口径，引用、@ 与回复格式只是字面线索。清洗、删减和语义判定均未由这些特征决定。
+
+### 唐山焦点评论正文清洗
+
+[`ts_clean_v1` 的生成入口](../scripts/README.md#唐山焦点评论正文清洗)以单条焦点评论为单位。对 `comments.parquet` 使用下列口径。
+
+| 字段 | 含义 |
+| --- | --- |
+| `record_id`、`level` | 批次内唯一文本 ID 与层级。用 ID 一对一回连该层级的原表，按[摸底时的来源映射](#唐山焦点评论原文摸底)回查全部来源坐标。批次路径和哈希由阶段清单固定。 |
+| `contentId`、`content_type`、`comment_id`、`root_record_id` | 原帖 ID、原帖类型、原始根评论 ID 和根记录 ID。根评论关联自身，回复仅关联同根讨论。 |
+| `author_id`、`reply_to_author_id` | 焦点作者 ID 和来源所记被回复作者 ID，保留文本与缺失。不能由此推定精确父评论。 |
+| `raw_text`、`clean_text` | 焦点原文与单独的清洗正文。空文填“无意义文本”，不得覆盖原文。 |
+| `is_placeholder`、`placeholder_reason` | 是否由程序填入占位符及原因。`image_only` 为纯图片，`deleted` 为删除占位语，`url_only` 为移除网址等后为空，`empty` 为其他清洗后空文。无占位时原因为 null。该标记独立于语义层编码。 |
+| `raw_offsets` | 按清洗正文顺序记录每个保留字符在原文中的位置，按从 0 开始的 Unicode 码点计。占位时为空列表。提取清洗正文区间 `[a,b)` 时取 `raw_offsets[a:b]`，连续位置可合成原文片段，遇间断须分段保存。 |
+
+`text_edits.parquet` 的 `record_id` 回连焦点记录，`raw_start`、`raw_end` 记录原文半开区间，`reason` 取 `url`、`entity`、`space`、`punctuation`、`image_only`、`deleted` 或 `blank`。网址内部的实体和空格一并记入网址，区间无重叠。原文未改动的记录无需生成删除区间。
+
+### 唐山占位记录参与范围
+
+[`eligibility.parquet` 生成入口](../scripts/README.md#唐山占位记录参与范围)保留清洗表的 `record_id`、`level`、`root_record_id`、`is_placeholder` 和 `placeholder_reason`。按焦点记录自身的 `is_placeholder` 取反得到 `embedding_eligible`、`clustering_eligible`、`target_model_eligible`，依次对应文本向量化、语义聚类、评价对象模型调用的占位检查。根节点占位不影响其回复的资格。作者原文恰为“无意义文本”不能据此排除。
+
+三个环节共用 `eligible_ids.parquet`，按 `record_id` 一对一关联阶段清单固定的清洗表，再应用当批留出与抽样规则。后续组织评论树和回填结果时保留全量节点。占位记录不提供评价证据，不编码为无评价对象，也不记为模型失败。
+
 ## 字段草案与映射规则
 
 下表中的字段名为便于讨论的建议。类型是建议形式；`null`／空值的实际存储方式待定，但语义上必须区分“未出现”“无法判断”“未标注”“不适用”和“结果不可观测”。原始字段名与原始值应保留，不能用草案覆盖来源信息。

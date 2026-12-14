@@ -17,6 +17,9 @@ from opinion_morality.workspace import SOURCES, TEMPLATE, WORKFLOW, sha256
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path("scripts/targets/consolidate_ts_roots.py")
 PRIOR = Path("scripts/targets/deduplicate_ts_replies.py")
+PROFILE = Path("scripts/targets/profile_ts_texts.py")
+CLEAN = Path("scripts/targets/clean_ts_texts.py")
+ELIGIBILITY = Path("scripts/targets/prepare_ts_eligibility.py")
 BASE = {
     "contentId": "000123456789012345678901",
     "comment_id": "0002",
@@ -111,13 +114,19 @@ def test_unmatched_root_and_reply_fail(tmp_path):
 
 
 def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
-    for path in (TEMPLATE, WORKFLOW, PRIOR, SCRIPT, Path("uv.lock")):
+    for path in (TEMPLATE, WORKFLOW, PRIOR, SCRIPT, PROFILE, CLEAN, ELIGIBILITY, Path("uv.lock")):
         (tmp_path / path).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / path, tmp_path / path)
     save(tmp_path, PRIMARY, [A, B, BASE | {"comment_id": "003"}])
     save(tmp_path, REFERENCE, [A])
+    posts = "data/raw/ts/tangshan_zhuihu_question_table.xlsx"
+    book = Workbook()
+    book.active.append(["title", "id", "answerId", "type"])
+    book.active.append(["X", "0001", BASE["contentId"], "answer"])
+    book.save(tmp_path / posts)
     (tmp_path / SOURCES).write_text(
-        "".join(f"{sha256(tmp_path / p)}  {p}\n" for p, _ in (PRIMARY, REFERENCE)), encoding="utf-8"
+        "".join(f"{sha256(tmp_path / p)}  {p}\n" for p in [PRIMARY[0], REFERENCE[0], posts]),
+        encoding="utf-8",
     )
     subprocess.run(
         [sys.executable, str(tmp_path / PRIOR), "--run-id", "prior"], cwd=tmp_path, check=True
@@ -129,6 +138,61 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     assert data["status"] == "verified" and data["counts"]["verified_sources"] == 4
     assert len(data["outputs_sha256"]) == 4
     assert subprocess.run(cmd, cwd=tmp_path, check=False).returncode != 0
+    profile = [
+        sys.executable,
+        str(tmp_path / PROFILE),
+        "--root-run-id",
+        "fresh",
+        "--reply-run-id",
+        "prior",
+        "--run-id",
+        "stats",
+    ]
+    subprocess.run(profile, cwd=tmp_path, check=True)
+    output = tmp_path / "outputs/runs/ts/stats/00_prepare/text_profile.json"
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["status"] == "verified"
+    assert result["counts"] == {"root": 2, "reply": 2, "all": 4, "excluded": 0}
+    assert result["statistics"]["all"]["flags"]["newline"] == 2
+    assert subprocess.run(profile, cwd=tmp_path, check=False).returncode != 0
+    clean = [
+        sys.executable,
+        str(tmp_path / CLEAN),
+        "--profile-run-id",
+        "stats",
+        "--run-id",
+        "texts",
+    ]
+    subprocess.run(clean, cwd=tmp_path, check=True)
+    cleaned = tmp_path / "outputs/runs/ts/texts/00_prepare/text_cleaning.json"
+    report = json.loads(cleaned.read_text(encoding="utf-8"))
+    assert report["status"] == "verified" and report["counts"]["verified_records"] == 4
+    assert subprocess.run(clean, cwd=tmp_path, check=False).returncode != 0
+    scope = [
+        sys.executable,
+        str(tmp_path / ELIGIBILITY),
+        "--clean-run-id",
+        "texts",
+        "--run-id",
+        "scope",
+    ]
+    subprocess.run(scope, cwd=tmp_path, check=True)
+    path = tmp_path / "outputs/runs/ts/scope/00_prepare/eligibility.json"
+    eligible = json.loads(path.read_text(encoding="utf-8"))
+    assert eligible["status"] == "verified" and eligible["counts"]["all"]["eligible"] == 4
+    assert subprocess.run(scope, cwd=tmp_path, check=False).returncode != 0
+    (tmp_path / "data/processed/ts/texts/comments.parquet").write_bytes(b"mismatch")
+    scope[-1] = "bad_clean"
+    assert subprocess.run(scope, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "data/processed/ts/bad_clean").exists()
+    (tmp_path / "data/interim/ts/stats/text_features.parquet").write_bytes(b"mismatch")
+    clean[-1] = "bad_features"
+    assert subprocess.run(clean, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "data/processed/ts/bad_features").exists()
+    (tmp_path / "data/interim/ts/fresh/roots.parquet").write_bytes(b"incorrect")
+    profile[-1] = "invalid"
+    assert subprocess.run(profile, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/invalid").exists()
     (tmp_path / "data/interim/ts/prior/replies.parquet").write_bytes(b"incorrect")
     cmd[-1] = "changed"
     assert subprocess.run(cmd, cwd=tmp_path, check=False).returncode != 0

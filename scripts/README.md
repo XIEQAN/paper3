@@ -10,6 +10,9 @@
 | `uv run --locked python scripts/workspace.py init --event <event> --run-id <run_id>` | 用当批实际值替换占位符。创建本地参数文件、目录及 layout.json，不启动数据处理。 |
 | `uv run --locked python scripts/targets/deduplicate_ts_replies.py --run-id <run_id>` | 只处理唐山两张评论表中的回复。使用全新批次名，脚本自行初始化，无需先运行 `init`。按 22 列原值合并，保留所有出处并逐行回查。 |
 | `uv run --locked python scripts/targets/consolidate_ts_roots.py --run-id <新批次名> --reply-run-id <已核验回复批次名>` | 自行初始化新的根评论批次。按唐山原帖 ID 和根评论 ID 组合整理、回查来源及字段差异，核对指定批次的回复与根讨论关联。 |
+| `uv run --locked python scripts/targets/profile_ts_texts.py --run-id <新批次名> --root-run-id <根评论批次名> --reply-run-id <回复批次名>` | 只读统计唐山两批焦点评论原文，自动初始化新批次，核对两批清单及其关联。 |
+| `uv run --locked python scripts/targets/clean_ts_texts.py --run-id <新批次名> --profile-run-id <已核验摸底批次名>` | 原文保留，单列清洗正文、占位标记、字符回查位置和删除记录。每条根评论与回复均保留。 |
+| `uv run --locked python scripts/targets/prepare_ts_eligibility.py --run-id <新批次名> --clean-run-id <已核验清洗批次名>` | 为文本向量化、语义聚类和评价对象模型调用准备共同的非占位 ID 清单。保留全量节点，不执行模型或抽样。 |
 
 事件代码为 `ts` 唐山、`xa` 西安、`xz` 徐州。批次名限 1–48 位小写字母、数字、下划线和短横线，以字母或数字开头，不使用系统保留名。已有路径会阻止初始化。中断后先查现存文件，保留未完成记录，再决定补跑或换编号。
 
@@ -35,3 +38,25 @@
 - `reply_roots.parquet` 每条回复关联一个根讨论。表中没有直接父评论推断。
 
 阶段清单在 `outputs/runs/ts/<新批次名>/00_prepare/root_consolidation.json`。核对 `status` 为 `verified`，`verified_sources` 与 `source_rows` 相等，`reply_links` 与指定回复批次的保留记录数相等。运行日志在同批 `logs/root_consolidation.json`。
+
+## 唐山焦点评论原文摸底
+
+本轮使用 `--root-run-id root_key_20261213 --reply-run-id reply_exact_20261213`。复跑时只替换输出批次名。输入的回复批次必须与根评论整理时绑定的批次一致。每条焦点记录计一次，不修改正文或另行去重。
+
+- `data/interim/ts/<新批次名>/text_features.parquet` 每条记录一行，按[字段说明](../docs/data_dictionary.md#唐山焦点评论原文摸底)回连原文、作者与来源。统计规则见[实现](../src/opinion_morality/ts_text_profile.py)。
+- `outputs/runs/ts/<新批次名>/00_prepare/text_profile.md` 列出根评论、回复与合计的分布。`text_profile.json` 保留原始计数、统计口径、版本、哈希和核验状态，日志在同批 `logs/text_profile.json`。回读明细并核对前后输入后写入 `verified`。长度、表情、引用等特征仅供后续讨论。
+
+## 唐山焦点评论正文清洗
+
+使用 `--profile-run-id text_profile_20261213` 从已核验清单定位根评论、回复、同根关联、来源表和原文特征。用唐山原帖表的内容 ID 连接原帖类型。运行前后核验前批哈希和原件。复跑时使用全新输出批次名，由脚本初始化。
+
+- `data/processed/ts/<新批次名>/comments.parquet` 包含各焦点评论的原文、清洗正文、占位状态及原文位置映射。`text_edits.parquet` 逐段登记删除原因。按[字段说明](../docs/data_dictionary.md#唐山焦点评论正文清洗)回查来源与证据。读取占位状态用 `is_placeholder`。
+- [清洗实现](../src/opinion_morality/ts_text_cleaning.py)先识别完整链接，再移除实体与半角空格，合并相邻相同标点。零长度文本不删行。链接匹配考虑本批导出的断空格，复用到其他语料前须复核边界。
+- `outputs/runs/ts/<新批次名>/00_prepare/text_cleaning.json` 登记参数、输入输出哈希、处理数量和回读结果，同批日志位于 `logs/text_cleaning.json`。核对 `status` 为 `verified`，`verified_records` 等于两类记录总数，`excluded` 为 0。
+
+## 唐山占位记录参与范围
+
+本轮指定 `--clean-run-id text_clean_20261213`。脚本校验清洗、摸底和前批清单，自动初始化新批次。复跑使用新的输出批次名。
+
+- `data/processed/ts/<新批次名>/eligibility.parquet` 保留全部焦点记录的 ID、关联根 ID、层级、占位原因和三个环节的资格。`eligible_ids.parquet` 只含通过占位检查的记录 ID。[字段说明](../docs/data_dictionary.md#唐山占位记录参与范围)列出回连方式。
+- `outputs/runs/ts/<新批次名>/00_prepare/eligibility.json` 记录输入输出版本、哈希、各层级数量与排除原因。运行日志在同批 `logs/eligibility.json`。核对 `status` 为 `verified` 及各层级 `eligible + excluded = retained`。清单不决定抽样、留出或实际模型调用。
