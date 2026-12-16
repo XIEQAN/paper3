@@ -295,7 +295,9 @@ def _merge_same_parent(
                 row["same_parent_reconnected"] = row["tree_method"] != "inferred_same_parent"
 
 
-def _match_known_depth(rows: dict[str, Row], nodes: dict[str, Row]) -> None:
+def _match_known_depth(
+    rows: dict[str, Row], nodes: dict[str, Row], *, include_single_node: bool = False
+) -> None:
     """Compare the last eligible turns of distinct nodes, independently of interaction history."""
     # Keep depths and node IDs fixed until all decisions in this pass have been made.
     for row in rows.values():
@@ -308,13 +310,20 @@ def _match_known_depth(rows: dict[str, Row], nodes: dict[str, Row]) -> None:
         if row["state"] != "multiple" or row["parent_node_id"] is not None:
             continue
         ids = row["earlier_ids"]
-        depths = {rows[i]["tree_depth"] for i in ids}
-        if None in depths or 1 in depths:
-            continue
         by_node: dict[str, list[str]] = defaultdict(list)
         for i in ids:
             by_node[rows[i]["node_id"]].append(i)
         if len(by_node) < 2:
+            if include_single_node and by_node:
+                # All earlier turns are now one node, even if its own path is incomplete.
+                row.update(
+                    tree_method="inferred_same_parent",
+                    parent_member_ids=sorted(ids, key=lambda i: (nodes[i]["time"], i)),
+                    parent_has_placeholder=any(nodes[i]["is_placeholder"] for i in ids),
+                )
+            continue
+        depths = {rows[i]["tree_depth"] for i in ids}
+        if None in depths or 1 in depths:
             continue
         latest = {key: max(nodes[i]["time"] for i in group) for key, group in by_node.items()}
         last = max(latest.values())
@@ -332,6 +341,38 @@ def _match_known_depth(rows: dict[str, Row], nodes: dict[str, Row]) -> None:
                 parent_has_placeholder=any(nodes[i]["is_placeholder"] for i in members),
             )
     _merge_same_parent(rows, nodes, refresh_only=True)
+
+
+def resolve_thread(group: list[Row], nodes: dict[str, Row]) -> dict[str, Row]:
+    """Extend the one-pass audit without mutating it or replacing any existing edge."""
+
+    def order(row: Row) -> tuple[bool, datetime, str]:
+        rid = row["record_id"]
+        return row["level"] != "root", nodes[rid]["time"] or datetime.max, rid
+
+    rows = {}
+    for original in sorted(group, key=order):
+        row = original.copy()
+        row["link_round"] = 0 if row["parent_node_id"] else None
+        row["depth_round"] = 0 if row["tree_depth"] is not None else None
+        rows[row["record_id"]] = row
+
+    # Threads are independent. A successful round consumes at least one pending reply.
+    pending = [r for r in rows.values() if r["state"] == "multiple" and not r["parent_node_id"]]
+    step = 0
+    while pending:
+        step += 1
+        _match_known_depth(rows, nodes, include_single_node=True)
+        remaining = [r for r in pending if not r["parent_node_id"]]
+        if len(remaining) == len(pending):
+            break
+        for row in rows.values():
+            if row["link_round"] is None and row["parent_node_id"]:
+                row["link_round"] = step
+            if row["depth_round"] is None and row["tree_depth"] is not None:
+                row["depth_round"] = step
+        pending = remaining
+    return rows
 
 
 def audit(

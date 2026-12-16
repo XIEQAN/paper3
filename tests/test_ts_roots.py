@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 from openpyxl import Workbook
 
-from opinion_morality import ts_replies, ts_roots
+from opinion_morality import comment_trees, ts_replies, ts_roots
 from opinion_morality.ts_replies import FIELDS, PRIMARY, REFERENCE
 from opinion_morality.workspace import SOURCES, TEMPLATE, WORKFLOW, sha256
 
@@ -21,6 +21,7 @@ PROFILE = Path("scripts/targets/profile_ts_texts.py")
 CLEAN = Path("scripts/targets/clean_ts_texts.py")
 ELIGIBILITY = Path("scripts/targets/prepare_ts_eligibility.py")
 CONTEXT = Path("scripts/targets/profile_ts_context.py")
+TREES = Path("scripts/targets/build_ts_trees.py")
 BASE = {
     "contentId": "000123456789012345678901",
     "comment_id": "0002",
@@ -124,6 +125,8 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
         CLEAN,
         ELIGIBILITY,
         CONTEXT,
+        TREES,
+        TREES.with_name("tree_reader.html"),
         Path("uv.lock"),
     ):
         (tmp_path / path).parent.mkdir(exist_ok=True, parents=True)
@@ -132,7 +135,7 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
         "child_reply_to_author_id": BASE["comment_author_id"],
         "child_created_time": datetime(2024, 1, 2),
     }
-    save(tmp_path, PRIMARY, [targeted, B, BASE | {"comment_id": "003"}])
+    save(tmp_path, PRIMARY, [targeted, B | {"comment_id": "003"}, BASE | {"comment_id": "003"}])
     save(tmp_path, REFERENCE, [targeted])
     posts = "data/raw/ts/tangshan_zhuihu_question_table.xlsx"
     book = Workbook()
@@ -299,6 +302,58 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     assert result["counts"]["all"]["nearest_selected"] == 0
     assert "既往互动" in (stage / "context.md").read_text(encoding="utf-8")
     assert subprocess.run(nearest, cwd=tmp_path, check=False).returncode != 0
+    trees = [
+        sys.executable,
+        str(tmp_path / TREES),
+        "--run-id",
+        "trees",
+        "--context-run-id",
+        "branches",
+    ]
+    assert subprocess.run(trees, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/trees").exists()
+    trees[-1] = "nearest_known"
+    subprocess.run(trees, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/trees/00_prepare"
+    result = json.loads((stage / "trees.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and len(result["outputs_sha256"]) == 6
+    assert result["counts"]["groups"]["unlinked"]["trees"] == 1
+    assert result["counts"]["groups"]["complete"]["trees"] == 1
+    folder = tmp_path / "data/processed/ts/trees"
+    comments = pq.read_table(folder / "complete_comments.parquet")
+    assert comments["tree_depth"].to_pylist() == [0, 1]
+    assert comments["raw_text"].to_pylist() == [BASE["comment_content"], B["child_content"]]
+    assert comments["comment_id"].to_pylist() == ["003", "003"]
+    assert comments["excel_row"].to_pylist() == [3, 3]
+    assert BASE["contentId"] in (stage / "trees.html").read_text(encoding="utf-8")
+    assert len(pq.read_table(folder / "all_links.parquet")) == 4
+    sources = {
+        "context": tmp_path / "data/interim/ts/nearest_known/context.parquet",
+        "eligible": tmp_path / "data/processed/ts/scope/eligible_ids.parquet",
+        "comments": tmp_path / "data/processed/ts/texts/comments.parquet",
+        "root": tmp_path / "data/interim/ts/fresh/roots.parquet",
+        "root_sources": tmp_path / "data/interim/ts/fresh/root_sources.parquet",
+        "reply": tmp_path / "data/interim/ts/prior/replies.parquet",
+        "reply_sources": tmp_path / "data/interim/ts/prior/reply_sources.parquet",
+    }
+    rerun = tmp_path / "rerun"
+    rerun.mkdir()
+    counts = comment_trees.export(sources, rerun)
+    assert counts == result["counts"]
+    assert comment_trees.markdown(counts) == (stage / "trees.md").read_text(encoding="utf-8")
+    for name in comment_trees.FILES:
+        assert sha256(rerun / name) == sha256(folder / name)
+    with pytest.raises(FileExistsError):
+        comment_trees.export(sources, rerun)
+    broken = tmp_path / "short.parquet"
+    pq.write_table(pq.read_table(sources["context"]).slice(0, 3), broken)
+    with pytest.raises(ValueError, match="coverage"):
+        comment_trees.export({**sources, "context": broken}, rerun)
+    assert subprocess.run(trees, cwd=tmp_path, check=False).returncode != 0
+    (tmp_path / "data/interim/ts/nearest_known/context.parquet").write_bytes(b"mismatch")
+    trees[3] = "bad_context"
+    assert subprocess.run(trees, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/bad_context").exists()
     (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
     context[-1] = "bad_scope"
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0

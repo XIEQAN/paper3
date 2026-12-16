@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>唐山事件 · 完整评论树</title>
+<style>
+*{box-sizing:border-box}
+:root{color:#172e39;background:#f4f6f5;font:15px/1.65 "Microsoft YaHei",sans-serif;--green:#08675c}
+body{max-width:1120px;margin:auto;padding:24px}
+header,nav,.heading,.meta{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{justify-content:space-between}h1{font-size:25px;letter-spacing:1px;margin:0}
+strong{color:var(--green)} small,.note,.meta{font-size:13px;color:#536673}
+nav{position:sticky;top:0;z-index:3;background:#f4f6f5;padding:14px 0}
+input,button,select{font:inherit;border:1px solid #bfcecd;padding:7px 11px;background:white;color:inherit;border-radius:7px}
+input{min-width:100px;flex:1}button,select{cursor:pointer}
+button:hover,button:focus-visible{background:#def2eb}button:disabled{opacity:.5;cursor:auto}
+#items{max-height:280px;background:white;overflow:auto}#items button{display:block;width:100%;text-align:left;border:0;border-radius:0}
+.heading{background:#183a44;color:white;padding:15px 20px;border-radius:9px;justify-content:space-between}
+.heading span{font-size:13px;color:#dcebe9}
+article{margin:10px 0;border-left:3px solid #90b9b4;padding:14px 18px;background:white;border-radius:0 8px 8px 0;scroll-margin-top:92px;position:relative}
+article:before{position:absolute;content:"";width:16px;border-top:1px solid #90b9b4;top:26px;left:-19px}
+article:first-child{border-color:var(--green)}article:first-child:before{display:none}
+article:target,article:focus{outline:2px solid #b07c1b}
+.meta b{color:var(--green);font-size:15px}
+article button{padding:0 7px;color:var(--green);border:none;background:#e9f5f2;font-size:13px}
+p{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px}
+.turn+.turn{border-top:1px dashed #ccd6d4;margin-top:12px;padding-top:10px}
+em{font-style:normal;background:#fff2d4;color:#75450a;padding:0 6px;border-radius:4px}
+@media(max-width:740px){body{padding:12px}nav{gap:5px;position:static}input{flex-basis:100%}article{padding:10px}}
+</style>
+<header><h1>唐山事件 · 完整评论树</h1><strong id="total"></strong></header>
+<div class="note">只显示全部回复可回到根的讨论。层级按规则重建，非空被回复作者 ID 对应的父节点均为推定。作者编号仅在本树内有效。</div>
+<nav>
+<input id="q" type="search" aria-label="查找评论树" placeholder="搜索根评论原文、根评论 ID、原帖 ID 或 ts:root:行号">
+<select id="filter" aria-label="筛选"><option>全部树</option><option>含合并节点</option><option>含时间就近匹配</option><option>按层级从深到浅</option></select>
+<button id="prev">上一棵</button><span id="position"></span><button id="next">下一棵</button>
+</nav>
+<div id="items"></div><section id="head" class="heading"></section><main></main>
+<div class="note">按分支展开，节点内按时间排列。来源行对应主表 ts_all_cmt。父发言行只列该次回复所采用的成员。占位记录保留结构，跳过语言证据。</div>
+<script type="application/json" id="payload">__TREES__</script>
+<script>
+const $=s=>document.querySelector(s), trees=JSON.parse($('#payload').textContent);
+const method={direct_root:'直接回复根评论',inferred_unique_reply:'推定 · 唯一候选',inferred_first_level:'推定 · 一级优先',inferred_same_parent:'推定 · 同父合并',inferred_nearest_known:'推定 · 时间就近',inferred_nearest_branch:'推定 · 同层时间就近'};
+const types={answer:'回答',article:'文章',zvideo:'视频'};
+const num=n=>n.toLocaleString('zh-CN');
+const add=(where,tag,text,cls='')=>{const el=document.createElement(tag);el.className=cls;el.textContent=text;where.append(el);return el};
+let list=trees,i=0;
+$('#total').textContent=num(trees.length)+' 棵 · 本地浏览';
+function show(n){
+ i=n; const main=$('main'),head=$('#head'); main.replaceChildren();head.replaceChildren();$('#items').replaceChildren();
+ $('#position').textContent=(list.length?num(i+1):0)+' / '+num(list.length);
+ $('#prev').disabled=i<=0;$('#next').disabled=i>=list.length-1;
+ if(!list.length){head.textContent='没有匹配的评论树';return}
+ const [post,kind,id,row,depth,nodes]=list[i];
+ add(head,'b',types[kind]+' '+post+'　根评论 '+id);
+ add(head,'span','ts:root:'+row+'　'+nodes.reduce((k,x)=>k+x[3].length,0)+' 条发言 · '+nodes.length+' 个节点 · 最深 '+depth+' 级');
+ nodes.forEach(([d,parent,author,turns],j)=>{
+  const card=add(main,'article','');card.id='n'+(j+1);card.tabIndex=-1;
+  card.style.marginLeft='min('+d*24+'px,'+Math.min(32,d*4)+'%)';
+  const meta=add(card,'div','','meta');
+  add(meta,'b','N'+(j+1)+'　'+(d?d+' 级':'根评论'));
+  add(meta,'span',author?'作者 '+author:'作者 ID 缺失');
+  if(parent)add(meta,'button','↑ 父节点 N'+parent).onclick=()=>$('#n'+parent).focus();
+  if(turns.length>1)add(meta,'em','同父合并 · '+turns.length+' 条');
+  turns.forEach(([source,t,raw,m,refs,blank])=>{
+    const part=add(card,'div','','turn');add(part,'p',raw);
+    const line=add(part,'div','','meta');
+    add(line,'span',(t||'时间缺失')+'　主表第 '+source+' 行');
+    if(m)add(line,'span',method[m]+'　父发言行 '+refs.join('、'));
+    if(blank)add(line,'em','占位');
+  })
+ });
+ window.scrollTo(0,0);
+}
+function search(){
+ const q=$('#q').value.trim(),f=$('#filter').selectedIndex;
+ list=trees.filter(([p,k,id,r,d,ns])=>(!q||id.includes(q)||p.includes(q)||('ts:root:'+r)===q||ns[0][3][0][2].includes(q))
+ &&(f!==1||ns.some(x=>x[3].length>1))&&(f!==2||ns.some(x=>x[3].some(y=>y[3]?.startsWith('inferred_nearest')))));
+ if(f===3)list.sort((a,b)=>b[4]-a[4]);
+ show(0);
+ if(q&&list.length>1)list.slice(0,50).forEach((x,j)=>add($('#items'),'button',x[2]+'　'+x[5][0][3][0][2].slice(0,48)).onclick=()=>show(j))
+}
+$('#q').oninput=search;$('#filter').onchange=search;$('#prev').onclick=()=>show(i-1);$('#next').onclick=()=>show(i+1);
+show(0);
+</script>
+</html>

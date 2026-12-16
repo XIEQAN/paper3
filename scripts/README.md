@@ -14,6 +14,7 @@
 | `uv run --locked python scripts/targets/clean_ts_texts.py --run-id <新批次名> --profile-run-id <已核验摸底批次名>` | 原文保留，单列清洗正文、占位标记、字符回查位置和删除记录。每条根评论与回复均保留。 |
 | `uv run --locked python scripts/targets/prepare_ts_eligibility.py --run-id <新批次名> --clean-run-id <已核验清洗批次名>` | 准备非占位 ID 清单。保留全量节点及历史资格列，不执行模型或抽样。 |
 | `uv run --locked python scripts/targets/profile_ts_context.py --run-id <新批次名> --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent --prefer-first-level --nearest-same-depth --merge-same-parent --nearest-known-depth` | [唐山标注上下文摸底](#唐山标注上下文摸底)。空 ID 直接到根，非空 ID 推定唯一匹配，多候选优先一级节点，同层不同分支按时间就近，各层同父合并后，对层级全部已知的剩余多节点候选统一按时间就近。 |
+| `uv run --locked python scripts/targets/build_ts_trees.py --run-id <新批次名> --context-run-id context_nearest_20261216` | [唐山完整评论树](#唐山完整评论树)。迭代到无新增，交付完整树和全量关系。 |
 
 事件代码为 `ts` 唐山、`xa` 西安、`xz` 徐州。批次名限 1–48 位小写字母、数字、下划线和短横线，以字母或数字开头，不使用系统保留名。已有路径会阻止初始化。中断后先查现存文件，保留未完成记录，再决定补跑或换编号。
 
@@ -78,3 +79,15 @@
 
 - `data/interim/ts/<新批次名>/context.parquet` 保留每个焦点的讨论归属、候选列表和中断原因。`post_coverage.parquet` 每个匹配原帖一行。按[数据字典](../docs/data_dictionary.md#唐山标注上下文摸底)回查。
 - `outputs/runs/ts/<新批次名>/00_prepare/` 内 `context.md` 为汇总，`context.json` 记录实际参数、哈希与数量，同批 `logs/context.json` 记录状态。核对 `verified`，`all` 和 `eligible` 下的 `state` 与 `relation` 分别加总到各自的 `replies`。不把候选路径当作已恢复的评论树。
+
+## 唐山完整评论树
+
+```powershell
+uv run --locked python scripts/targets/build_ts_trees.py --run-id trees_complete_20261216 --context-run-id context_nearest_20261216
+```
+
+复跑更换 `--run-id`。输入必须是完成上面七项规则且核验通过的上下文批次。入口检查原件、上游清单、正文和来源映射的哈希。各根讨论独立处理，每轮只对仍未选父的多候选发言重试。按轮初的同父分组和层级选择，再刷新节点和上下游路径，直到无新增。只在整棵树所有回复能回根时进入完整树表。
+
+- [建树入口](targets/build_ts_trees.py)调用[匹配规则](../src/opinion_morality/ts_context.py)和[整树核验与输出](../src/opinion_morality/comment_trees.py)。输入路径、代表行和主表约定适用于唐山。其他事件需先核实列、根键、来源坐标和时间字段。
+- `data/processed/ts/<新批次名>/` 下 `tree_index.parquet`、`all_links.parquet` 保留所有根和发言。 `complete_nodes.parquet` 与 `complete_comments.parquet` 只含完整树。见[字段和连接方式](../docs/data_dictionary.md#唐山完整评论树)。
+- `outputs/runs/ts/<新批次名>/00_prepare/` 下 `trees.md` 为逐轮对账，`trees.json` 为含哈希的运行清单，`trees.html` 支持离线搜索完整树和查看原文，仅用于本地审阅。状态日志在同批 `logs/trees.json`。

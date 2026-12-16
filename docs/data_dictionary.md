@@ -175,6 +175,21 @@
 
 `eligible_ids.parquet` 按 `record_id` 一对一关联阶段清单固定的清洗表。唐山首批[不划分测试集](数据处理滚动说明.md#唐山人工标注选样目标)，清单中的记录均可参与选样，实际入选情况另记。2026-12-14 已取消人工选样中的向量化和聚类，原资格列仅保留历史口径。后续组织评论树和回填结果时保留全量节点。占位记录不提供评价证据，不编码为无评价对象，也不记为模型失败。
 
+### 唐山完整评论树
+
+[正式建树](../scripts/README.md#唐山完整评论树)读取 `context_nearest_20261216`，以 `trees_complete_20261216` 保存最终关系。原帖映射沿用上游 `post_coverage.parquet` 的 `contentId`、类型、工作表和行号。树以 `root_record_id` 为键，可用 `contentId` 和 `comment_id` 组合复核。以下四表均在同一批次的 [processed 目录](../data/processed/ts/trees_complete_20261216/)。
+
+| 表 | 单位与字段 |
+| --- | --- |
+| `tree_index.parquet` | 每个根讨论一行。 `replies` 为合并前的回复数，`nodes` 含根和暂未接通的节点，`baseline_unplaced` 和 `unplaced` 为迭代前后未定层回复数。 `max_known_depth` 取已接通发言的最大层级。 |
+| `all_links.parquet` | 全量发言，每个 `record_id` 一行。保留原有 `state`、候选和时间诊断。正式关系使用本表的 `node_id`、`parent_node_id`、`tree_method`、`parent_member_ids`、`parent_has_placeholder`、`tree_depth`。字段含义见下方[上下文摸底](#唐山标注上下文摸底)。节点成员变化可能使节点 ID 更新，跨批只按记录 ID 关联。 |
+| `complete_nodes.parquet` | 完整树内每个逻辑节点一行。 `node_order` 为树内从 1 开始的先序编号，兄弟节点按首条发言时间再按记录 ID 排列。 `path_node_ids` 从根到当前节点并含两端，`member_ids` 列出该节点全部发言 ID。 |
+| `complete_comments.parquet` | 完整树内每条发言一行，顺序同节点表展开成员。完整保留清洗表的原文、清洗文、字符映射、作者及被回复作者 ID、占位状态，附本批关系字段。语境只按每条焦点的 `parent_member_ids` 读取，跳过占位正文。 |
+
+- `tree_status` 中 `complete` 表示有回复且全部能回根，`partial` 表示仅部分能回根，`unlinked` 表示有回复但全部不能回根，`root_only` 表示没有已收录回复。未定层的发言仍保留根归属和已有的直接父节点。
+- `link_round` 和 `depth_round` 分别记录采用父节点与首次可定层的轮次。0 为输入批次已知，空值表示对应关系或层级未建立。根的层级为 0，父节点及关联轮次留空。
+- `created_time` 为发言本身的时间。 `source_file`、`sheet`、`excel_row` 指根的代表行或回复在主表的第一处记录。所有出现位置仍按 `record_id` 回查清单固定的 `root_sources.parquet`、`reply_sources.parquet`。合并与排序只用于结构和展示。完整度不衡量平台原始回复关系的正确率。
+
 ### 唐山标注上下文摸底
 
 [生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。

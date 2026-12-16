@@ -5,6 +5,7 @@ import pyarrow.parquet as pq
 import pytest
 from openpyxl import Workbook
 
+from opinion_morality.comment_trees import build_thread
 from opinion_morality.ts_context import (
     COLUMNS,
     audit,
@@ -12,6 +13,7 @@ from opinion_morality.ts_context import (
     markdown,
     post_stats,
     posts,
+    resolve_thread,
     summarize,
 )
 
@@ -388,6 +390,96 @@ def test_same_parent_keeps_distinct_branches_levels_and_unresolved_parents_separ
 KNOWN_RULES = {**BRANCH_RULES, "merge_same_parent": True, "nearest_known_depth": True}
 
 
+def test_whole_tree_membership_paths_and_incomplete_exclusion():
+    turns = [
+        node("r", "a", 0),
+        node("b", "b", 1),
+        node("other", "c", 2),
+        node("one", "z", 3, "b"),
+        node("leaf", "f", 4, "z"),
+        node("two", "z", 5, "b"),
+        node("three", "z", 6, "c"),
+        node("gap", "g", 7, "missing"),
+    ]
+    sources = {
+        r["record_id"]: dict(r, source_file="fixture", sheet="s", excel_row=i)
+        for i, r in enumerate(turns, 2)
+    }
+    group = audit(turns, **KNOWN_RULES)
+    index, links, ordered = build_thread(group[:-1], sources)
+    assert index["tree_status"] == "complete" and len(links) == 7
+    assert [n["member_ids"] for n in ordered] == [
+        ["r"],
+        ["b"],
+        ["one", "two"],
+        ["leaf"],
+        ["other"],
+        ["three"],
+    ]
+    assert ordered[3]["path_node_ids"] == [n["node_id"] for n in ordered[:4]]
+    assert links[4]["parent_member_ids"] == ["one"]
+    for subset, expected in [
+        (group, "partial"),
+        (group[:1], "root_only"),
+        (group[:1] + group[-1:], "unlinked"),
+    ]:
+        index, links, ordered = build_thread(subset, sources)
+        assert index["tree_status"] == expected and not ordered and len(links) == len(subset)
+    group[4]["parent_member_ids"] = ["two"]
+    with pytest.raises(ValueError, match="parent time"):
+        build_thread(group, sources)
+
+
+def test_resolve_thread_freezes_rounds_and_uses_visible_members_only():
+    nodes = [
+        node("r", "a", 0),
+        node("b", "b", 1),
+        node("older", "a", 2, "b"),
+        node("recent", "a", 3, "a"),
+        node("c", "c", 4, "b"),
+        node("d", "d", 5, "b"),
+        node("new", "c", 6, "a"),
+        node("left", "d", 7, "c"),
+        node("right", "d", 8, "c", blank=True),
+        node("child", "e", 9, "d"),
+        node("tail", "g", 10, "e"),
+        node("later", "d", 11, "c"),
+        node("p", "z", 12, "b"),
+    ]
+    original = audit(nodes[::-1], **KNOWN_RULES)
+    rows = resolve_thread(original, {r["record_id"]: r for r in nodes})
+    assert rows["new"]["link_round"] == 0
+    assert rows["left"]["link_round"] == rows["right"]["link_round"] == 1
+    assert rows["child"]["link_round"] == 2 and rows["child"]["tree_depth"] == 6
+    assert rows["child"]["parent_member_ids"] == ["left", "right"]
+    assert rows["child"]["parent_has_placeholder"]
+    assert rows["later"]["node_id"] == rows["child"]["parent_node_id"]
+    assert rows["tail"]["link_round"] == 0 and rows["tail"]["depth_round"] == 2
+    assert rows["tail"]["tree_depth"] == 7
+    assert next(x for x in original if x["record_id"] == "left")["tree_depth"] is None
+
+
+def test_resolve_thread_keeps_ties_partial_depths_and_missing_authors_separate():
+    nodes = [
+        node("r", "a", 0),
+        node("b", "b", 1),
+        node("s", "s", 2),
+        node("x", "c", 3, "b"),
+        node("y", "c", 3, "s"),
+        node("tie", "d", 4, "c"),
+        node("z", "c", 5, "none"),
+        node("partial", "e", 6, "c"),
+        node("down", "u", 7, "e"),
+        node("na", None, 8, "s"),
+        node("nb", None, 9, "s"),
+    ]
+    rows = resolve_thread(audit(nodes, **KNOWN_RULES), {n["record_id"]: n for n in nodes})
+    assert rows["tie"]["link_round"] is None and rows["partial"]["link_round"] is None
+    assert rows["down"]["parent_member_ids"] == ["partial"]
+    assert rows["down"]["depth_round"] is None
+    assert rows["na"]["node_id"] != rows["nb"]["node_id"]
+
+
 def test_nearest_known_depth_beats_interaction_without_leaking_later_members():
     nodes = [
         node("r", "a", 0),
@@ -419,6 +511,10 @@ def test_nearest_known_depth_beats_interaction_without_leaking_later_members():
     assert rows["child"]["parent_node_id"] == rows["again"]["node_id"] == rows["fresh"]["node_id"]
     assert rows["child"]["tree_depth"] == 5 and rows["child"]["nearest_reconnected"]
     assert rows["pending"]["tree_depth"] is None and rows["pending"]["nearest_last_time"] is None
+    final = resolve_thread(values, {n["record_id"]: n for n in nodes})
+    assert final["pending"]["tree_method"] == "inferred_same_parent"
+    assert final["pending"]["parent_member_ids"] == ["fresh", "again"]
+    assert final["pending"]["tree_depth"] == 5 and final["pending"]["link_round"] == 1
     stats = summarize(values, {"01": dict(has_title=True, has_body=True, body_chars=1)})
     assert stats["nearest_selected"] == stats["nearest_cross_selected"] == 3
     assert stats["nearest_reconnected"] == 1
