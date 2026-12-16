@@ -1,5 +1,6 @@
 interface:
   display_name: "Handoff"
   short_description: "Compact a conversation into a handoff"
+  default_prompt: "请使用 $handoff 为下一次会话整理当前进度、已确认决定和待解决的问题。"
 policy:
   allow_implicit_invocation: false

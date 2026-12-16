@@ -49,7 +49,13 @@ def inputs(scope: str) -> tuple[dict[str, Path], dict[str, str], dict[str, Any]]
     return sources, hashes, data["counts"]
 
 
-def run(run_id: str, scope: str, *, empty_target_is_root: bool = False) -> None:
+def run(
+    run_id: str,
+    scope: str,
+    *,
+    empty_target_is_root: bool = False,
+    nonempty_target_replies_only: bool = False,
+) -> None:
     start = time.perf_counter()
     started = datetime.now(UTC)
     sources, hashes, expected = inputs(scope)
@@ -71,7 +77,18 @@ def run(run_id: str, scope: str, *, empty_target_is_root: bool = False) -> None:
             "quantiles": "nearest_rank_nonblank",
         },
     )
-    if empty_target_is_root:
+    if nonempty_target_replies_only:
+        settings["input"]["relation_rules"] = {
+            "scope": "ts_replies_only",
+            "empty_child_reply_to_author_id": (
+                "confirmed_direct_root" if empty_target_is_root else "missing_target"
+            ),
+            "empty_source": "user_confirmed_20261214" if empty_target_is_root else None,
+            "nonempty_child_reply_to_author_id": "same_root_target_author_earlier_replies_only",
+            "nonempty_source": "user_confirmed_20261215",
+            "unique_candidate": "inferred_only",
+        }
+    elif empty_target_is_root:
         settings["input"]["relation_rules"] = {
             "scope": "ts_replies_only",
             "empty_child_reply_to_author_id": "confirmed_direct_root",
@@ -82,7 +99,8 @@ def run(run_id: str, scope: str, *, empty_target_is_root: bool = False) -> None:
     meta: dict[str, Any] = {
         "command": f"uv run --locked python scripts/targets/profile_ts_context.py "
         f"--run-id {run_id} --eligibility-run-id {scope}"
-        + (" --empty-target-is-root" if empty_target_is_root else ""),
+        + (" --empty-target-is-root" if empty_target_is_root else "")
+        + (" --nonempty-target-replies-only" if nonempty_target_replies_only else ""),
         "settings": settings,
         "inputs": hashes,
         "started_utc": started.isoformat(),
@@ -107,7 +125,12 @@ def run(run_id: str, scope: str, *, empty_target_is_root: bool = False) -> None:
     }
     log.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     try:
-        stats = ts_context.export(sources, folder, empty_target_is_root=empty_target_is_root)
+        stats = ts_context.export(
+            sources,
+            folder,
+            empty_target_is_root=empty_target_is_root,
+            nonempty_target_replies_only=nonempty_target_replies_only,
+        )
         for key, field in (("all", "retained"), ("eligible", "eligible")):
             s = stats[key]
             if (
@@ -166,8 +189,18 @@ if __name__ == "__main__":
         action="store_true",
         help="Apply the confirmed Tangshan rule for empty child_reply_to_author_id.",
     )
+    parser.add_argument(
+        "--nonempty-target-replies-only",
+        action="store_true",
+        help="For nonempty targets, exclude the root but keep its author's replies.",
+    )
     args = parser.parse_args()
     try:
-        run(args.run_id, args.eligibility_run_id, empty_target_is_root=args.empty_target_is_root)
+        run(
+            args.run_id,
+            args.eligibility_run_id,
+            empty_target_is_root=args.empty_target_is_root,
+            nonempty_target_replies_only=args.nonempty_target_replies_only,
+        )
     except (KeyError, OSError, ValueError) as exc:
         parser.error(str(exc))

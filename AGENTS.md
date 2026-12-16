@@ -30,7 +30,10 @@
 | 代码、配置与复跑核验 | [$paper3-verification-loop](.agents/skills/paper3-verification-loop/SKILL.md) |
 | 试标、条件对照与误差核验 | [$paper3-results-analysis](.agents/skills/paper3-results-analysis/SKILL.md) |
 | 完整阶段报告 | [$paper3-results-report](.agents/skills/paper3-results-report/SKILL.md) |
+| 用户明确要求会话交接 | [$handoff](.agents/skills/handoff/SKILL.md) |
 
 用户明确要求独立代码审查或关键规则测试时，可使用 [paper3-code-reviewer](.codex/agents/paper3-code-reviewer.toml) 或 [paper3-tdd-guide](.codex/agents/paper3-tdd-guide.toml)。两者继承当前模型与权限。如果运行时缺少角色选择器且允许委派，可向独立子代理提供对应角色指引和限定任务，记录实际调用方式。
 
-前两项技能为项目自编。其余四项与两个角色适配自 [claude-scholar 固定提交](https://github.com/Galaxy-Dawn/claude-scholar/tree/b672e80951a2348dd6136316d096603bf2dc5b83)，[许可](docs/third_party/claude-scholar-LICENSE.txt)随项目保存。
+前两项技能为项目自编。第 3–6 项与两个角色适配自 [claude-scholar 固定提交](https://github.com/Galaxy-Dawn/claude-scholar/tree/b672e80951a2348dd6136316d096603bf2dc5b83)，[许可](docs/third_party/claude-scholar-LICENSE.txt)随项目保存。
+
+`handoff` 来自 [Matt Pocock 的 skills 固定提交](https://github.com/mattpocock/skills/tree/dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf/skills/productivity/handoff)，沿用[原许可](.agents/skills/handoff/LICENSE)。项目只在界面配置中补充中文调用提示，保留显式调用设置。

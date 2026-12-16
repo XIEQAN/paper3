@@ -37,7 +37,7 @@
 - **回答。** 内容表中 `type = answer` 时，`title` 是问题标题，`id` 是问题编号，`answerId` 是回答编号，`content` 是回答正文。一个问题可以有多条回答，所以同一 `title` 和 `id` 可重复。评论表通过 `contentId = answerId` 找到具体回答，再从回答行的 `id` 找到所属问题。
 - **文章和视频。** 内容表中 `type = article` 或 `zvideo` 时，`id` 是文章或视频自身的编号。通过 `contentId = id` 连接评论。该行的 `answerId` 可指向相关回答，作为另一项关联信息登记。
 - **评论层级。** 直接发在回答、文章或视频下的留言称为根评论，正文在 `comment_content`。`child_content` 是同一根讨论下的回复正文。唐山本批从根向下计层，根的直接下级称为一级评论（一级回复）。同根的其他回复可能更深。原始 `comment_id` 标识根评论。
-- **回复对象。** `child_reply_to_author_id` 记录被回复作者。用户确认唐山已识别回复的这个字段为空即直接回复根评论。有值时只表明被回复作者，具体父评论须另核。`child_author_id` 是回复者本人，不用于触发这条规则。全部回复字段为空的行只记根节点。
+- **回复对象。** `child_reply_to_author_id` 记录被回复作者。用户确认唐山已识别回复中，空值表示直接回复根评论，有值表示回复同根内的另一条回复，具体是哪条仍须核验。`child_author_id` 是回复者本人，不用于触发这条规则。全部回复字段为空的行只记根节点。
 
 ### 三个事件的来源差异
 
@@ -85,7 +85,7 @@
 | `child_content`、`child_created_time`、`child_like_count` | 回复正文、记录的发布时间、点赞数。 |
 | `child_author_id`、`child_author_name`、`child_author_headline` | 回复作者标识、展示名、个人简介。 |
 | `child_author_gender`、`child_author_ip`、`child_hot` | 回复作者性别、IP 相关字段及热度相关字段，定义和编码待确认。 |
-| `child_reply_to_author_name`、`child_reply_to_author_id` | 被回复作者的展示名、标识。唐山回复按[一级回复规则](#唐山标注上下文摸底)解释空 ID，保留原始值。 |
+| `child_reply_to_author_name`、`child_reply_to_author_id` | 被回复作者的展示名、标识。唐山回复按[父评论候选规则](#唐山标注上下文摸底)解释空与非空 ID，保留原始值。 |
 
 原表没有单列提供子评论 ID 或精确父评论 ID。回复记录有正文、时间、作者 ID 或展示名中的至少一项。独立回复总量目前无法确认。时间字段的极值反映原表中可读的日期时间，实际采集起止与覆盖另核。
 
@@ -177,7 +177,7 @@
 
 ### 唐山标注上下文摸底
 
-[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_root_20261214`。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。旧 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
+[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_reply_20261215`。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -186,8 +186,8 @@
 | `root_record_id`、`root_placeholder`、`is_placeholder` | 所属根记录、根是否占位和焦点是否占位。只限制焦点时仍保留全部节点作为关系证据。 |
 | `author_missing`、`time_missing`、`has_target_name`、`target_relation` | 焦点作者 ID 或时间缺失、被回复者有无展示名、被回复作者与根作者的 ID 对比。无被回复作者 ID 优先单列。 |
 | `only_root_before` | 时间可比较且焦点为唯一最早回复，根严格早于它。只代表库内时序，不证明直接关系。 |
-| `earlier_ids`、`same_time`、`unknown_time`、`later` | 同根中被回复作者严格更早的记录 ID 列表、同刻数、时间无法比较数和后发数，排除自身。不按昵称、行序或最近时间推断。 |
-| `state`、`confirmed_parent_id` | 仅 `level=reply` 且 `reply_to_author_id` 为空时记 `direct_root`，确定父 ID 为 `root_record_id`。`target_relation=missing_target` 记录来源字段为空，关系已确定。其余确定父 ID 留空。根为 `root`，有 ID 的回复按作者与时间区分多个、同刻或时间不明、唯一、仅后发、无匹配，含 `single_root` 在内均为候选。 |
+| `earlier_ids`、`same_time`、`unknown_time`、`later` | 被回复作者 ID 非空时，统计同根中该作者严格更早的回复 ID 列表、同刻数、时间无法比较数和后发数。四项均排除根评论和焦点自身，保留根作者的其他回复。不按昵称、行序或最近时间推断。 |
+| `state`、`confirmed_parent_id` | 仅 `level=reply` 且 `reply_to_author_id` 为空时记 `direct_root`，确定父 ID 为 `root_record_id`。`target_relation=missing_target` 记录来源字段为空，关系已确定。其余确定父 ID 留空。根为 `root`。非空 ID 有多个更早候选时记 `multiple`，否则依次区分同刻或时间不明（`uncertain_time`）、唯一推断候选（`single_reply`）、仅后发（`later_only`）、无匹配（`no_match`）。`single_root` 只在历史批次出现。 |
 | `upstream_ids`、`stop`、`upstream_placeholder` | 按确定关系或唯一候选由近及远回溯，记录路径、终止状态及有无占位。仅在回复范围内统计 `stop=root`。一级回复直接到根，其他到根路径均含推断。不能把路径长度直接当成已证实层级。 |
 
 ## 字段草案与映射规则

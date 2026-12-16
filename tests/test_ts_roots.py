@@ -128,8 +128,12 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     ):
         (tmp_path / path).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / path, tmp_path / path)
-    save(tmp_path, PRIMARY, [A, B, BASE | {"comment_id": "003"}])
-    save(tmp_path, REFERENCE, [A])
+    targeted = A | {
+        "child_reply_to_author_id": BASE["comment_author_id"],
+        "child_created_time": datetime(2024, 1, 2),
+    }
+    save(tmp_path, PRIMARY, [targeted, B, BASE | {"comment_id": "003"}])
+    save(tmp_path, REFERENCE, [targeted])
     posts = "data/raw/ts/tangshan_zhuihu_question_table.xlsx"
     book = Workbook()
     book.active.append(["title", "id", "answerId", "type", "content"])
@@ -204,18 +208,28 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     audit = tmp_path / "outputs/runs/ts/context/00_prepare/context.json"
     info = json.loads(audit.read_text(encoding="utf-8"))
     assert info["status"] == "verified"
-    assert info["counts"]["all"]["state"] == {"missing_target": 2}
+    assert info["counts"]["all"]["state"] == {"missing_target": 1, "single_root": 1}
     assert info["counts"]["posts"]["answer"]["posts"] == 1
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0
     context[-1] = "direct"
     subprocess.run([*context, "--empty-target-is-root"], cwd=tmp_path, check=True)
     direct = tmp_path / "outputs/runs/ts/direct/00_prepare/context.json"
     totals = json.loads(direct.read_text(encoding="utf-8"))["counts"]["all"]
-    assert totals["confirmed"] == totals["reached"] == 2 and totals["single"] == 0
+    assert totals["confirmed"] == totals["single"] == 1 and totals["reached"] == 2
     data = pq.read_table(tmp_path / "data/interim/ts/direct/context.parquet").to_pylist()
     for row in data:
-        expected = row["root_record_id"] if row["level"] == "reply" else None
+        expected = row["root_record_id"] if row["state"] == "direct_root" else None
         assert row["confirmed_parent_id"] == expected
+    context[-1] = "replies_only"
+    latest = [*context, "--empty-target-is-root", "--nonempty-target-replies-only"]
+    subprocess.run(latest, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/replies_only/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--nonempty-target-replies-only" in result["command"]
+    assert result["counts"]["all"]["state"] == {"direct_root": 1, "no_match": 1}
+    assert result["counts"]["eligible"]["reached"] == 1
+    assert "排除根评论" in (stage / "context.md").read_text(encoding="utf-8")
+    assert subprocess.run(latest, cwd=tmp_path, check=False).returncode != 0
     (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
     context[-1] = "bad_scope"
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0

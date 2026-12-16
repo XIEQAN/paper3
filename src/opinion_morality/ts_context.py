@@ -117,7 +117,12 @@ def classify(earlier: list[str], root: str, unknown: int, later: int) -> str:
     return "later_only" if later else "no_match"
 
 
-def audit(nodes: list[Row], *, empty_target_is_root: bool = False) -> list[Row]:
+def audit(
+    nodes: list[Row],
+    *,
+    empty_target_is_root: bool = False,
+    nonempty_target_replies_only: bool = False,
+) -> list[Row]:
     """Compare same-discussion author matches; ties never establish temporal priority."""
     index = {r["record_id"]: r for r in nodes}
     by_author: dict[tuple[str, str], list[Row]] = defaultdict(list)
@@ -131,7 +136,8 @@ def audit(nodes: list[Row], *, empty_target_is_root: bool = False) -> list[Row]:
             or any(r[k] != root[k] for k in ("contentId", "comment_id", "content_type"))
         ):
             raise ValueError("Bad discussion link")
-        if r["author_id"]:
+        # Keep the root in the thread and in paths, excluding only its own turn from matches.
+        if r["author_id"] and (not nonempty_target_replies_only or r["level"] == "reply"):
             by_author[root_id, r["author_id"]].append(r)
         threads[root_id].append(r)
     result: dict[str, Row] = {}
@@ -272,12 +278,24 @@ def summarize(rows: list[Row], by_post: dict[str, Row]) -> Row:
     return stats
 
 
-def export(sources: dict[str, Path], folder: Path, *, empty_target_is_root: bool = False) -> Row:
+def export(
+    sources: dict[str, Path],
+    folder: Path,
+    *,
+    empty_target_is_root: bool = False,
+    nonempty_target_replies_only: bool = False,
+) -> Row:
     nodes = load_nodes(sources)
     by_post = posts(sources["posts"], {r["contentId"]: r["content_type"] for r in nodes})
     if any(by_post[r["contentId"]]["content_type"] != r["content_type"] for r in nodes):
         raise ValueError("Inconsistent post type")
-    rows = audit(nodes, empty_target_is_root=empty_target_is_root)
+    rows = audit(
+        nodes,
+        empty_target_is_root=empty_target_is_root,
+        nonempty_target_replies_only=nonempty_target_replies_only,
+    )
+    if nonempty_target_replies_only and any(r["root_record_id"] in r["earlier_ids"] for r in rows):
+        raise ValueError("Unexpected root among reply candidates")
     table = pa.Table.from_pylist(rows)
     if empty_target_is_root:
         key = "confirmed_parent_id"
@@ -305,6 +323,8 @@ def export(sources: dict[str, Path], folder: Path, *, empty_target_is_root: bool
     }
     if empty_target_is_root:
         summary["empty_target_is_root"] = True
+    if nonempty_target_replies_only:
+        summary["nonempty_target_replies_only"] = True
     return summary
 
 
@@ -312,6 +332,7 @@ def markdown(stats: Row) -> str:
     """Keep the report free of user-identifying text."""
     all_rows, eligible = stats["all"], stats["eligible"]
     current = stats.get("empty_target_is_root", False)
+    replies_only = stats.get("nonempty_target_replies_only", False)
     lines = [
         "# 唐山打人事件 · 标注上下文可恢复性",
         "",
@@ -403,7 +424,14 @@ def markdown(stats: Row) -> str:
                 "direct_blank_root": "一级回复中根评论正文占位",
             }
         )
-    lines += ["", "## 被回复作者与根作者", "", "以下均按回复计。作者相同也可能回应其后续发言。"]
+    lines += [
+        "",
+        "## 被回复作者与根作者",
+        "",
+        "以下均按回复计。被回复作者 ID 非空时排除根评论，保留根作者在同一讨论中的其他回复。"
+        if replies_only
+        else "以下均按回复计。作者相同也可能回应其后续发言。",
+    ]
     section(
         {
             "root_author": "与根作者相同",
@@ -417,11 +445,19 @@ def markdown(stats: Row) -> str:
         "",
         "## 父评论已确定与候选情况" if current else "## 直接父评论候选",
         "",
-        "在同一根讨论内按被回复作者 ID 查找严格早于焦点的发言，排除自身。"
-        "同刻和未知时间不打破并列。已找到多个更早候选时归入多候选。"
+        (
+            "在同一根讨论内按被回复作者 ID 查找严格早于焦点的其他回复。"
+            if replies_only
+            else "在同一根讨论内按被回复作者 ID 查找严格早于焦点的发言，排除自身。"
+        )
+        + "同刻和未知时间不打破并列。已找到多个更早候选时归入多候选。"
         "不以昵称、行序或时间最近代替证据。",
     ]
     states = dict(STATES)
+    if replies_only:
+        del states["single_root"]
+        states["no_match"] = "同根内未见该作者的其他回复"
+        states["later_only"] = "该作者的其他回复均晚于焦点"
     if current:
         del states["missing_target"]
         states = {"direct_root": "一级回复，按空 ID 规则确定", **states}
@@ -468,7 +504,7 @@ def markdown(stats: Row) -> str:
         section({d: f"{d} 步到根" for d in depths}, "depths_to_root")
     if all_rows["partial_stop"]:
         section(
-            {k: f"中断于{v}" for k, v in STATES.items() if k in all_rows["partial_stop"]},
+            {k: f"中断于{v}" for k, v in states.items() if k in all_rows["partial_stop"]},
             "partial_stop",
         )
     lines += [

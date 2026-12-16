@@ -102,6 +102,44 @@ def test_confirmed_root_only_for_empty_target_on_reply():
     assert stats["name_only"] == 1 and stats["unresolved"] == 1 and stats["complete_text"] == 0
 
 
+def test_nonempty_target_excludes_root_but_keeps_replies_by_root_author():
+    nodes = [
+        node("r", "a", 0),
+        node("top", "b", 1),
+        node("again", "a", 2, "b", blank=True),
+        node("child", "c", 3, "a"),
+        node("below", "d", 4, "c"),
+        node("self", "a", 5, "a"),
+        node("many", "e", 6, "a"),
+        node("z", "a", 0, root="z"),
+        node("only", "f", 1, "a", root="z"),
+        node("stops", "g", 2, "f", root="z"),
+    ]
+    legacy = audit(nodes, empty_target_is_root=True)
+    assert legacy[3]["state"] == "multiple" and legacy[8]["state"] == "single_root"
+    rows = audit(nodes[::-1], empty_target_is_root=True, nonempty_target_replies_only=True)
+    r = {row["record_id"]: row for row in rows}
+    assert r["top"]["confirmed_parent_id"] == "r"
+    assert all(not row["confirmed_parent_id"] for row in rows if row["record_id"] != "top")
+    assert r["child"]["target_relation"] == "root_author"
+    assert r["child"]["earlier_ids"] == r["self"]["earlier_ids"] == ["again"]
+    assert r["below"]["upstream_ids"] == ["child", "again", "top", "r"]
+    assert r["below"]["upstream_placeholder"] and r["below"]["stop"] == "root"
+    assert r["many"]["state"] == "multiple" and set(r["many"]["earlier_ids"]) == {"again", "self"}
+    assert r["only"]["only_root_before"] and r["only"]["state"] == "no_match"
+    assert r["stops"]["stop"] == "no_match" and r["stops"]["upstream_ids"] == ["only"]
+
+
+@pytest.mark.parametrize("second", [None, 2, 3])
+def test_root_time_never_counts_as_reply_time(second):
+    nodes = [node("r", "a", second), node("x", "b", 2, "a")]
+    opts = dict(empty_target_is_root=True, nonempty_target_replies_only=True)
+    r = audit(nodes, **opts)[1]
+    assert r["state"] == "no_match" and r["same_time"] == r["unknown_time"] == r["later"] == 0
+    r = audit([*nodes, node("other", "a", second)], **opts)[1]
+    assert r["state"] == ("later_only" if second == 3 else "uncertain_time")
+
+
 def test_post_coverage(tmp_path):
     path = tmp_path / "book.xlsx"
     wb = Workbook()
@@ -159,6 +197,13 @@ def test_export_preserves_hidden_ancestors_and_fails_on_misalignment(tmp_path):
     assert stats["eligible"]["reached"] == 2 and stats["eligible"]["complete_text"] == 0
     assert stats["eligible"]["blank_body"] == 2
     assert "2 步到根" in markdown(stats)
+    latest = tmp_path / "replies_only"
+    latest.mkdir()
+    stats = export(paths, latest, empty_target_is_root=True, nonempty_target_replies_only=True)
+    assert stats["eligible"]["reached"] == 0 and stats["eligible"]["partial"] == 1
+    assert stats["all"]["state"] == {"later_only": 1, "single_reply": 1}
+    assert "中断于该作者的其他回复均晚于焦点" in markdown(stats)
+    assert "唯一更早候选为根评论" not in markdown(stats)
     write("eligible", [{"record_id": "1"}])
     with pytest.raises(ValueError, match="Eligibility mismatch"):
         export(paths, tmp_path)
