@@ -177,7 +177,7 @@
 
 ### 唐山标注上下文摸底
 
-[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_parent_20261215`。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。上一批 `context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
+[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_first_20261215`。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -191,6 +191,10 @@
 | `parent_record_id`、`parent_method` | 研究采用的直接父记录文本 ID 和依据。空 ID 的一级回复取根记录，记 `direct_root`。非空 ID 仅在 `state=single_reply` 时取唯一更早的其他回复，记 `inferred_unique_reply`。按父记录 ID 连接清洗表的 `record_id`。上游中断时仍采用已识别的直接父记录。根和未识别父评论的回复两列均为空，可按 `state` 区分原因。 |
 | `parent_placeholder` | 直接父记录正文是否占位。父记录未指定时为空。占位时保留关系，不用占位词作证据。 |
 | `upstream_ids`、`stop`、`upstream_placeholder` | 按研究采用的父记录由近及远回溯，记录路径、终止状态及任一上游节点有无占位。仅在回复范围内统计 `stop=root`。一级回复直接到根，其他到根路径均含推断。不能把路径长度直接当成已证实层级。 |
+| `node_id` | 树节点 ID。一级评论按同一根记录和已知发言作者分组，使用 `first:` 加两者组成的 JSON 数组的 SHA-256。缺失作者的一级评论和其他记录沿用记录 ID。合并只改变树上的节点归属。 |
+| `parent_node_id`、`tree_method` | 树上直接父节点及依据。沿用 `direct_root` 和 `inferred_unique_reply`，新增 `inferred_first_level` 表示 `multiple` 中优先取该作者严格更早的一级节点。无一级候选的多候选仍待定。原始 `state`、`parent_record_id` 和 `upstream_ids` 等列保留合并前的记录关系。 |
+| `parent_member_ids`、`parent_has_placeholder` | 本次直接父节点的可用成员记录 ID，及其中是否含占位。直接到根时为根 ID 列表。推定一级父节点时只列严格早于焦点的成员，按时间排序，同刻成员按记录 ID 稳定展示。依次回查正文并跳过占位，不补入同节点的后发成员。无父节点时为空列表和空值。 |
+| `tree_depth` | 按树关系可到根时的推定层级，根为 0，一级为 1。上游中断留空。精确父评论及树深度均无平台原生字段。 |
 
 ## 字段草案与映射规则
 

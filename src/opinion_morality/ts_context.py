@@ -2,6 +2,8 @@
 
 # ruff: noqa: RUF001 -- Chinese punctuation in the report.
 
+import hashlib
+import json
 import re
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -118,13 +120,59 @@ def classify(earlier: list[str], root: str, unknown: int, later: int) -> str:
 
 
 def validate_parent_rules(
-    empty_target_is_root: bool, nonempty_target_replies_only: bool, use_unique_reply_parent: bool
+    empty_target_is_root: bool,
+    nonempty_target_replies_only: bool,
+    use_unique_reply_parent: bool,
+    prefer_first_level: bool = False,
 ) -> None:
+    if prefer_first_level and not use_unique_reply_parent:
+        raise ValueError("--prefer-first-level requires --use-unique-reply-parent")
     if use_unique_reply_parent and not (empty_target_is_root and nonempty_target_replies_only):
         raise ValueError(
             "--use-unique-reply-parent requires --empty-target-is-root "
             "and --nonempty-target-replies-only"
         )
+
+
+def _add_tree_link(row: Row, nodes: dict[str, Row], prior: dict[str, Row]) -> None:
+    """Keep record evidence intact. Only strict predecessors can supply parent text."""
+    rid = row["record_id"]
+    node_id = rid
+    author = nodes[rid]["author_id"]
+    parent = row["parent_record_id"]
+    method = row["parent_method"]
+    members = [parent] if parent else []
+    depth = None
+    if row["state"] == "root":
+        depth = 0
+    elif method == "direct_root":
+        depth = 1
+        if author:
+            key = json.dumps([parent, author], separators=(",", ":"))
+            node_id = "first:" + hashlib.sha256(key.encode()).hexdigest()
+    elif method == "inferred_unique_reply":
+        parent = prior[members[0]]["node_id"]
+        previous_depth = prior[members[0]]["tree_depth"]
+        if previous_depth is not None:
+            depth = previous_depth + 1
+    elif row["state"] == "multiple":
+        first = [i for i in row["earlier_ids"] if prior[i]["state"] == "direct_root"]
+        if first:
+            # Order members for display only. Never pick a representative as the parent.
+            members = sorted(first, key=lambda i: (nodes[i]["time"], i))
+            (parent,) = {prior[i]["node_id"] for i in members}
+            method = "inferred_first_level"
+            depth = 2
+    row.update(
+        node_id=node_id,
+        parent_node_id=parent,
+        parent_member_ids=members,
+        tree_method=method,
+        tree_depth=depth,
+        parent_has_placeholder=(
+            any(nodes[i]["is_placeholder"] for i in members) if members else None
+        ),
+    )
 
 
 def audit(
@@ -133,10 +181,14 @@ def audit(
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
+    prefer_first_level: bool = False,
 ) -> list[Row]:
     """Compare same-discussion author matches; ties never establish temporal priority."""
     validate_parent_rules(
-        empty_target_is_root, nonempty_target_replies_only, use_unique_reply_parent
+        empty_target_is_root,
+        nonempty_target_replies_only,
+        use_unique_reply_parent,
+        prefer_first_level,
     )
     index = {r["record_id"]: r for r in nodes}
     by_author: dict[tuple[str, str], list[Row]] = defaultdict(list)
@@ -235,6 +287,8 @@ def audit(
                     parent_method=method,
                     parent_placeholder=index[parent]["is_placeholder"] if parent else None,
                 )
+            if prefer_first_level:
+                _add_tree_link(result[rid], index, result)
     return [result[n["record_id"]] for n in nodes]
 
 
@@ -307,6 +361,20 @@ def summarize(rows: list[Row], by_post: dict[str, Row]) -> Row:
             inferred_parent=sum(r["parent_method"] == "inferred_unique_reply" for r in replies),
             parent_placeholder=sum(r["parent_placeholder"] is True for r in replies),
         )
+    if rows and "parent_node_id" in rows[0]:
+        preferred = [r for r in replies if r["tree_method"] == "inferred_first_level"]
+        assigned = sum(r["parent_node_id"] is not None for r in replies)
+        stats.update(
+            first_preferred=len(preferred),
+            first_merged=sum(len(r["parent_member_ids"]) > 1 for r in preferred),
+            first_only=sum(len(r["parent_member_ids"]) == len(r["earlier_ids"]) for r in preferred),
+            first_time_flag=sum(bool(r["same_time"] or r["unknown_time"]) for r in preferred),
+            tree_assigned=assigned,
+            tree_unresolved=len(replies) - assigned,
+            tree_multiple=stats["state"].get("multiple", 0) - len(preferred),
+            tree_reached=sum(r["tree_depth"] is not None for r in replies),
+            tree_second=sum(r["tree_depth"] == 2 for r in replies),
+        )
     return stats
 
 
@@ -317,6 +385,7 @@ def export(
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
+    prefer_first_level: bool = False,
 ) -> Row:
     nodes = load_nodes(sources)
     by_post = posts(sources["posts"], {r["contentId"]: r["content_type"] for r in nodes})
@@ -327,6 +396,7 @@ def export(
         empty_target_is_root=empty_target_is_root,
         nonempty_target_replies_only=nonempty_target_replies_only,
         use_unique_reply_parent=use_unique_reply_parent,
+        prefer_first_level=prefer_first_level,
     )
     if nonempty_target_replies_only and any(r["root_record_id"] in r["earlier_ids"] for r in rows):
         raise ValueError("Unexpected root among reply candidates")
@@ -338,7 +408,18 @@ def export(
         for key in ("parent_record_id", "parent_method", "parent_placeholder"):
             dtype = pa.bool_() if key == "parent_placeholder" else pa.string()
             table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
-    for key in ("earlier_ids", "upstream_ids"):
+    if prefer_first_level:
+        for key, dtype in (
+            ("parent_node_id", pa.string()),
+            ("tree_method", pa.string()),
+            ("tree_depth", pa.int64()),
+            ("parent_has_placeholder", pa.bool_()),
+        ):
+            table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
+    lists = ["earlier_ids", "upstream_ids"]
+    if prefer_first_level:
+        lists.append("parent_member_ids")
+    for key in lists:
         table = table.set_column(
             table.column_names.index(key),
             key,
@@ -365,6 +446,8 @@ def export(
         summary["nonempty_target_replies_only"] = True
     if use_unique_reply_parent:
         summary["use_unique_reply_parent"] = True
+    if prefer_first_level:
+        summary["prefer_first_level"] = True
     return summary
 
 
@@ -374,6 +457,7 @@ def markdown(stats: Row) -> str:
     current = stats.get("empty_target_is_root", False)
     replies_only = stats.get("nonempty_target_replies_only", False)
     adopted = stats.get("use_unique_reply_parent", False)
+    tree = stats.get("prefer_first_level", False)
     lines = [
         "# 唐山打人事件 · 标注上下文可恢复性",
         "",
@@ -443,10 +527,32 @@ def markdown(stats: Row) -> str:
             "author_missing": "焦点作者 ID 缺失",
         }
     )
+    if tree:
+        lines += [
+            "",
+            "## 评论树的一级节点优先结果",
+            "",
+            "同一根下同一已知作者的一级回复合并成一个节点。存在多个更早候选时，"
+            "优先关联被回复作者的一级节点。只采用严格早于焦点的成员，保留同刻及时间不明标记。"
+            "按回复记录计数。合并、时间标记等分项有重叠。",
+        ]
+        section(
+            {
+                "first_preferred": "多候选中新增一级父节点关联",
+                "first_only": "其中全部候选均为一级",
+                "first_merged": "其中有多个一级成员",
+                "first_time_flag": "其中另有同刻或时间不明记录",
+                "tree_second": "推定二级回复总数（含原唯一匹配）",
+                "tree_assigned": "已有父节点（含直接到根和推定）",
+                "tree_reached": "可沿父节点回到根",
+                "tree_unresolved": "仍无父节点",
+                "tree_multiple": "其中仍有多个候选",
+            }
+        )
     if adopted:
         lines += [
             "",
-            "## 研究采用的直接父评论",
+            "## 合并及优先选择前的直接父记录" if tree else "## 研究采用的直接父评论",
             "",
             "被回复作者 ID 为空时直接到根。非空时，若同根内该作者只有一条严格更早的其他回复，"
             "且无同刻或时间不明的干扰，就采用该回复作为推定父评论。"
@@ -543,7 +649,7 @@ def markdown(stats: Row) -> str:
     )
     lines += [
         "",
-        "## 上游回溯路径" if adopted else "## 上游候选链",
+        "## 优先选择前的记录路径" if tree else ("## 上游回溯路径" if adopted else "## 上游候选链"),
         "",
         (
             "一级回复直接到根。其余按唯一候选逐级回溯，遇到缺失或歧义停止。"
@@ -577,21 +683,25 @@ def markdown(stats: Row) -> str:
             {k: f"中断于{v}" for k, v in states.items() if k in all_rows["partial_stop"]},
             "partial_stop",
         )
+    guidance = "候选链供核查，未经确认不放入已证实父评论字段。"
+    if tree:
+        guidance = (
+            "按 parent_node_id 和 tree_method 取树关系。按 parent_member_ids 的顺序回查"
+            "该步可用的原始发言，跳过占位正文。不要把同一节点后发的评论带入焦点语境。"
+        )
+    elif adopted:
+        guidance = "按 parent_record_id 取直接父评论，保留推定标记。父 ID 为空时只提供已知背景。"
     lines += [
         "",
         "## 标注使用建议",
         "",
         "人工和模型共用焦点、原帖、根讨论及同版事件背景。标明正文缺失和占位。"
-        + (
-            "按 parent_record_id 取直接父评论，保留推定标记。父 ID 为空时只提供已知背景。"
-            if adopted
-            else "候选链供核查，未经确认不放入已证实父评论字段。"
-        )
+        + guidance
         + "证据取自焦点评论。同根背景不代表作者评价对象。",
         "",
         "逐条核查时以 context.parquet 的 record_id 回查清洗表和分层来源表，"
         "以 contentId 连接 post_coverage.parquet 的工作表和原帖行号。"
-        "未建正式树、抽样或标注。",
+        + ("树关系为部分恢复，未抽样或标注。" if tree else "未建正式树、抽样或标注。"),
         "",
     ]
     return "\n".join(lines)

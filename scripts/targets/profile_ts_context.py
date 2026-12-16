@@ -56,9 +56,13 @@ def run(
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
+    prefer_first_level: bool = False,
 ) -> None:
     ts_context.validate_parent_rules(
-        empty_target_is_root, nonempty_target_replies_only, use_unique_reply_parent
+        empty_target_is_root,
+        nonempty_target_replies_only,
+        use_unique_reply_parent,
+        prefer_first_level,
     )
     start = time.perf_counter()
     started = datetime.now(UTC)
@@ -98,6 +102,13 @@ def run(
                 unique_source="user_confirmed_20261215",
                 parent_record_id="direct_root_or_inferred_unique_reply",
             )
+        if prefer_first_level:
+            settings["input"]["relation_rules"].update(
+                first_level="prefer_in_multiple_strictly_earlier_replies",
+                first_level_group=["root_record_id", "known_author_id"],
+                first_level_source="user_confirmed_20261215",
+                parent_member_ids="strict_predecessors_for_inferred_first_level",
+            )
     elif empty_target_is_root:
         settings["input"]["relation_rules"] = {
             "scope": "ts_replies_only",
@@ -111,7 +122,8 @@ def run(
         f"--run-id {run_id} --eligibility-run-id {scope}"
         + (" --empty-target-is-root" if empty_target_is_root else "")
         + (" --nonempty-target-replies-only" if nonempty_target_replies_only else "")
-        + (" --use-unique-reply-parent" if use_unique_reply_parent else ""),
+        + (" --use-unique-reply-parent" if use_unique_reply_parent else "")
+        + (" --prefer-first-level" if prefer_first_level else ""),
         "settings": settings,
         "inputs": hashes,
         "started_utc": started.isoformat(),
@@ -142,6 +154,7 @@ def run(
             empty_target_is_root=empty_target_is_root,
             nonempty_target_replies_only=nonempty_target_replies_only,
             use_unique_reply_parent=use_unique_reply_parent,
+            prefer_first_level=prefer_first_level,
         )
         for key, field in (("all", "retained"), ("eligible", "eligible")):
             s = stats[key]
@@ -174,6 +187,17 @@ def run(
                 )
             ):
                 raise ValueError("Parent assignment mismatch")
+            if (
+                prefer_first_level
+                and s["nodes"]
+                and (
+                    s["tree_assigned"] != s["assigned"] + s["first_preferred"]
+                    or s["tree_assigned"] + s["tree_unresolved"] != s["replies"]
+                    or s["tree_second"] != s["depths_to_root"].get("2", 0) + s["first_preferred"]
+                    or not s["reached"] <= s["tree_reached"] <= s["tree_assigned"]
+                )
+            ):
+                raise ValueError("First-level assignment mismatch")
         body = ts_context.markdown(stats)
         report.write_text(body, encoding="utf-8", newline="\n")
         if report.read_text(encoding="utf-8") != body or inputs(scope) != (
@@ -222,6 +246,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Use a unique eligible reply as the inferred parent. Requires both target rules.",
     )
+    parser.add_argument(
+        "--prefer-first-level",
+        action="store_true",
+        help="Prefer a first-level node grouped by root and author in multiple matches.",
+    )
     args = parser.parse_args()
     try:
         run(
@@ -230,6 +259,7 @@ if __name__ == "__main__":
             empty_target_is_root=args.empty_target_is_root,
             nonempty_target_replies_only=args.nonempty_target_replies_only,
             use_unique_reply_parent=args.use_unique_reply_parent,
+            prefer_first_level=args.prefer_first_level,
         )
     except (KeyError, OSError, ValueError) as exc:
         parser.error(str(exc))

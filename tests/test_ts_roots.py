@@ -243,6 +243,22 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     assert result["counts"]["eligible"]["inferred_parent"] == 0
     assert result["settings"]["input"]["relation_rules"]["unique_candidate"] == "inferred_parent"
     assert subprocess.run(parents, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "first"
+    first = [*context, "--prefer-first-level"]
+    assert subprocess.run(first, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/first").exists()
+    first.extend(parents[len(context) :])
+    subprocess.run(first, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/first/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--prefer-first-level" in result["command"]
+    assert result["counts"]["all"]["tree_assigned"] == 1
+    assert "一级节点优先" in (stage / "context.md").read_text(encoding="utf-8")
+    data = pq.read_table(tmp_path / "data/interim/ts/first/context.parquet").to_pylist()
+    [top] = [row for row in data if row["state"] == "direct_root"]
+    assert top["parent_member_ids"] == [top["root_record_id"]]
+    assert top["tree_depth"] == 1 and top["parent_node_id"] == top["root_record_id"]
+    assert subprocess.run(first, cwd=tmp_path, check=False).returncode != 0
     (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
     context[-1] = "bad_scope"
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0

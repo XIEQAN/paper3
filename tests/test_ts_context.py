@@ -172,6 +172,64 @@ def test_apply_unique_reply_parent_preserves_basis_and_unresolved_paths():
         audit(nodes, use_unique_reply_parent=True)
 
 
+def test_first_level_precedence_groups_only_prior_members_under_same_root():
+    rows = [
+        node("r", "a", 0),
+        node("b1", "b", 1),
+        node("c", "c", 2, "b"),
+        node("b2", "b", 3, "c"),
+        node("prefer", "d", 4, "b"),
+        node("b3", "b", 5, blank=True),
+        node("merge", "d", 6, "b"),
+        node("b4", "b", 6),
+        node("b5", "b", 7),
+        node("other", "b", 1, root="z"),
+        node("z", "a", 0, root="z"),
+        node("x", None, 2),
+        node("y", None, 2),
+        node("below", "e", 7, "d"),
+        node("chain", "f", 8, "e"),
+        node("child", "g", 8, "f"),
+        node("level3", "h", 7, "c"),
+        node("f1", "i", 5),
+        node("f2", "i", 1),
+        node("only", "j", 6, "i"),
+        node("continue", "k", 9, "j"),
+        node("ambiguous", "l", 5, "i"),
+    ]
+    opts = dict(
+        empty_target_is_root=True, nonempty_target_replies_only=True, use_unique_reply_parent=True
+    )
+    with pytest.raises(ValueError, match="requires"):
+        audit(rows, prefer_first_level=True)
+    base = audit(rows[::-1], **opts)
+    new = audit(rows[::-1], prefer_first_level=True, **opts)
+    for prev, current in zip(base, new, strict=True):
+        assert {k: current[k] for k in prev} == prev
+    r = {row["record_id"]: row for row in new}
+    b = r["b1"]["node_id"]
+    assert b == r["b3"]["node_id"] == r["b4"]["node_id"] == r["b5"]["node_id"]
+    assert b not in {r["other"]["node_id"], r["b2"]["node_id"], r["c"]["node_id"]}
+    assert r["x"]["node_id"] != r["y"]["node_id"]
+    assert r["c"]["parent_node_id"] == r["prefer"]["parent_node_id"] == b
+    assert r["prefer"]["parent_member_ids"] == r["c"]["parent_member_ids"] == ["b1"]
+    assert not r["prefer"]["parent_has_placeholder"]
+    assert r["merge"]["same_time"] == 1 and r["merge"]["parent_has_placeholder"]
+    assert r["merge"]["parent_member_ids"] == ["b1", "b3"]
+    assert r["merge"]["parent_record_id"] is None and r["merge"]["tree_depth"] == 2
+    assert r["merge"]["tree_method"] == "inferred_first_level"
+    assert r["only"]["parent_member_ids"] == ["f2", "f1"]
+    assert r["continue"]["tree_depth"] == r["level3"]["tree_depth"] == 3
+    assert r["below"]["parent_node_id"] is None and r["below"]["state"] == "multiple"
+    assert r["child"]["tree_depth"] is None and r["chain"]["parent_node_id"] == "below"
+    assert r["ambiguous"]["state"] == "uncertain_time"
+    assert r["ambiguous"]["parent_member_ids"] == []
+    stats = summarize(new, {"01": dict(has_title=True, has_body=True, body_chars=4)})
+    assert stats["first_preferred"] == 3 and stats["first_time_flag"] == 1
+    assert stats["first_merged"] == 2 and stats["first_only"] == stats["tree_multiple"] == 1
+    assert stats["tree_assigned"] == stats["assigned"] + 3
+
+
 def test_post_coverage(tmp_path):
     path = tmp_path / "book.xlsx"
     wb = Workbook()
