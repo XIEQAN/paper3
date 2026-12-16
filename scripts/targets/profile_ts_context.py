@@ -55,7 +55,11 @@ def run(
     *,
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
+    use_unique_reply_parent: bool = False,
 ) -> None:
+    ts_context.validate_parent_rules(
+        empty_target_is_root, nonempty_target_replies_only, use_unique_reply_parent
+    )
     start = time.perf_counter()
     started = datetime.now(UTC)
     sources, hashes, expected = inputs(scope)
@@ -88,6 +92,12 @@ def run(
             "nonempty_source": "user_confirmed_20261215",
             "unique_candidate": "inferred_only",
         }
+        if use_unique_reply_parent:
+            settings["input"]["relation_rules"].update(
+                unique_candidate="inferred_parent",
+                unique_source="user_confirmed_20261215",
+                parent_record_id="direct_root_or_inferred_unique_reply",
+            )
     elif empty_target_is_root:
         settings["input"]["relation_rules"] = {
             "scope": "ts_replies_only",
@@ -100,7 +110,8 @@ def run(
         "command": f"uv run --locked python scripts/targets/profile_ts_context.py "
         f"--run-id {run_id} --eligibility-run-id {scope}"
         + (" --empty-target-is-root" if empty_target_is_root else "")
-        + (" --nonempty-target-replies-only" if nonempty_target_replies_only else ""),
+        + (" --nonempty-target-replies-only" if nonempty_target_replies_only else "")
+        + (" --use-unique-reply-parent" if use_unique_reply_parent else ""),
         "settings": settings,
         "inputs": hashes,
         "started_utc": started.isoformat(),
@@ -130,6 +141,7 @@ def run(
             folder,
             empty_target_is_root=empty_target_is_root,
             nonempty_target_replies_only=nonempty_target_replies_only,
+            use_unique_reply_parent=use_unique_reply_parent,
         )
         for key, field in (("all", "retained"), ("eligible", "eligible")):
             s = stats[key]
@@ -151,6 +163,17 @@ def run(
                 )
             ):
                 raise ValueError("Direct-root accounting mismatch")
+            if (
+                use_unique_reply_parent
+                and s["nodes"]
+                and (
+                    s["assigned"] != s["confirmed"] + s["inferred_parent"]
+                    or s["inferred_parent"] != s["state"].get("single_reply", 0)
+                    or s["assigned"] + s["unresolved"] != s["replies"]
+                    or s["assigned"] != s["reached"] + s["partial"]
+                )
+            ):
+                raise ValueError("Parent assignment mismatch")
         body = ts_context.markdown(stats)
         report.write_text(body, encoding="utf-8", newline="\n")
         if report.read_text(encoding="utf-8") != body or inputs(scope) != (
@@ -194,6 +217,11 @@ if __name__ == "__main__":
         action="store_true",
         help="For nonempty targets, exclude the root but keep its author's replies.",
     )
+    parser.add_argument(
+        "--use-unique-reply-parent",
+        action="store_true",
+        help="Use a unique eligible reply as the inferred parent. Requires both target rules.",
+    )
     args = parser.parse_args()
     try:
         run(
@@ -201,6 +229,7 @@ if __name__ == "__main__":
             args.eligibility_run_id,
             empty_target_is_root=args.empty_target_is_root,
             nonempty_target_replies_only=args.nonempty_target_replies_only,
+            use_unique_reply_parent=args.use_unique_reply_parent,
         )
     except (KeyError, OSError, ValueError) as exc:
         parser.error(str(exc))

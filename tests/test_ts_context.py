@@ -140,6 +140,38 @@ def test_root_time_never_counts_as_reply_time(second):
     assert r["state"] == ("later_only" if second == 3 else "uncertain_time")
 
 
+def test_apply_unique_reply_parent_preserves_basis_and_unresolved_paths():
+    nodes = [
+        node("r", "a", 0),
+        node("first", "a", 1, "missing", blank=True),
+        node("next", "b", 2, "a"),
+        node("more", "a", 3),
+        node("ambiguous", "c", 4, "a"),
+        node("tied", "d", 5, "b"),
+        node("same", "b", 5),
+        node("unknown", "e", None, "a"),
+        node("nested", "f", 6, "c"),
+    ]
+    opts = dict(empty_target_is_root=True, nonempty_target_replies_only=True)
+    before = audit(nodes, **opts)
+    rows = audit(nodes, use_unique_reply_parent=True, **opts)
+    for prev, current in zip(before, rows, strict=True):
+        assert {k: current[k] for k in prev} == prev
+    r = {row["record_id"]: row for row in rows}
+    assert r["more"]["parent_record_id"] == r["more"]["confirmed_parent_id"] == "r"
+    assert r["more"]["parent_method"] == "direct_root"
+    assert r["next"]["parent_record_id"] == "first" and r["next"]["confirmed_parent_id"] is None
+    assert r["next"]["parent_method"] == "inferred_unique_reply"
+    assert r["next"]["parent_placeholder"] and r["next"]["stop"] == "no_match"
+    assert r["nested"]["parent_record_id"] == "ambiguous" and r["nested"]["stop"] == "multiple"
+    assert r["tied"]["earlier_ids"] == ["next"] and r["tied"]["state"] == "uncertain_time"
+    for key in ("r", "first", "ambiguous", "tied", "unknown"):
+        assert r[key]["parent_record_id"] is r[key]["parent_method"] is None
+        assert r[key]["parent_placeholder"] is None
+    with pytest.raises(ValueError, match="requires"):
+        audit(nodes, use_unique_reply_parent=True)
+
+
 def test_post_coverage(tmp_path):
     path = tmp_path / "book.xlsx"
     wb = Workbook()
@@ -204,6 +236,21 @@ def test_export_preserves_hidden_ancestors_and_fails_on_misalignment(tmp_path):
     assert stats["all"]["state"] == {"later_only": 1, "single_reply": 1}
     assert "中断于该作者的其他回复均晚于焦点" in markdown(stats)
     assert "唯一更早候选为根评论" not in markdown(stats)
+    parents = tmp_path / "parents"
+    parents.mkdir()
+    stats = export(
+        paths,
+        parents,
+        empty_target_is_root=True,
+        nonempty_target_replies_only=True,
+        use_unique_reply_parent=True,
+    )
+    assert stats["all"]["assigned"] == stats["eligible"]["inferred_parent"] == 1
+    assert stats["all"]["reached"] == 0
+    assert "推定父评论" in markdown(stats)
+    table = pq.read_table(parents / "context.parquet")
+    assert table["parent_record_id"].to_pylist() == [None, None, "1"]
+    assert table["parent_method"].to_pylist() == [None, None, "inferred_unique_reply"]
     write("eligible", [{"record_id": "1"}])
     with pytest.raises(ValueError, match="Eligibility mismatch"):
         export(paths, tmp_path)

@@ -230,6 +230,19 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     assert result["counts"]["eligible"]["reached"] == 1
     assert "排除根评论" in (stage / "context.md").read_text(encoding="utf-8")
     assert subprocess.run(latest, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "parents"
+    parents = [*context, "--use-unique-reply-parent"]
+    assert subprocess.run(parents, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/parents").exists()
+    parents.extend(["--empty-target-is-root", "--nonempty-target-replies-only"])
+    subprocess.run(parents, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/parents/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--use-unique-reply-parent" in result["command"]
+    assert result["counts"]["all"]["assigned"] == 1
+    assert result["counts"]["eligible"]["inferred_parent"] == 0
+    assert result["settings"]["input"]["relation_rules"]["unique_candidate"] == "inferred_parent"
+    assert subprocess.run(parents, cwd=tmp_path, check=False).returncode != 0
     (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
     context[-1] = "bad_scope"
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0

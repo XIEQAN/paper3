@@ -13,7 +13,7 @@
 | `uv run --locked python scripts/targets/profile_ts_texts.py --run-id <新批次名> --root-run-id <根评论批次名> --reply-run-id <回复批次名>` | 只读统计唐山两批焦点评论原文，自动初始化新批次，核对两批清单及其关联。 |
 | `uv run --locked python scripts/targets/clean_ts_texts.py --run-id <新批次名> --profile-run-id <已核验摸底批次名>` | 原文保留，单列清洗正文、占位标记、字符回查位置和删除记录。每条根评论与回复均保留。 |
 | `uv run --locked python scripts/targets/prepare_ts_eligibility.py --run-id <新批次名> --clean-run-id <已核验清洗批次名>` | 准备非占位 ID 清单。保留全量节点及历史资格列，不执行模型或抽样。 |
-| `uv run --locked python scripts/targets/profile_ts_context.py --run-id <新批次名> --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only` | [唐山标注上下文摸底](#唐山标注上下文摸底)。空 ID 直接到根，非空 ID 只在其他回复中找候选。 |
+| `uv run --locked python scripts/targets/profile_ts_context.py --run-id <新批次名> --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent` | [唐山标注上下文摸底](#唐山标注上下文摸底)。空 ID 直接到根，非空 ID 唯一匹配时推定父评论。 |
 
 事件代码为 `ts` 唐山、`xa` 西安、`xz` 徐州。批次名限 1–48 位小写字母、数字、下划线和短横线，以字母或数字开头，不使用系统保留名。已有路径会阻止初始化。中断后先查现存文件，保留未完成记录，再决定补跑或换编号。
 
@@ -64,9 +64,9 @@
 
 ## 唐山标注上下文摸底
 
-当前执行 `uv run --locked python scripts/targets/profile_ts_context.py --run-id context_reply_20261215 --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only`。复跑更换 `--run-id`。脚本自行初始化，拒绝覆盖。上游清单固定非占位 ID、清洗正文、根评论、回复、来源及唐山原帖表。前后均校验原件与上游哈希。
+当前执行 `uv run --locked python scripts/targets/profile_ts_context.py --run-id context_parent_20261215 --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent`。复跑更换 `--run-id`。脚本自行初始化，拒绝覆盖。上游清单固定非占位 ID、清洗正文、根评论、回复、来源及唐山原帖表。前后均校验原件与上游哈希。
 
-两个参数分别处理唐山回复的被回复作者 ID。空值确定为一级回复。非空时排除根评论，只查同根内该作者严格早于焦点的其他回复，保留根作者后续发言。唯一候选仍为推断。仅用 `--empty-target-is-root` 可复现 `context_root_20261214`，两项均省略可复现 `context_20261214`。
+前两项规则分别处理空值直接到根和非空时排除根评论。`--use-unique-reply-parent` 在两项规则同时启用时，将唯一匹配的更早回复用作推定父评论，按 `parent_record_id` 回连并保留 `parent_method`。同刻或时间不明影响唯一性时不推定。省略最后一项可复现 `context_reply_20261215`，仅用 `--empty-target-is-root` 可复现 `context_root_20261214`，三项均省略可复现 `context_20261214`。
 
 - `data/interim/ts/<新批次名>/context.parquet` 保留每个焦点的讨论归属、候选列表和中断原因。`post_coverage.parquet` 每个匹配原帖一行。按[数据字典](../docs/data_dictionary.md#唐山标注上下文摸底)回查。
 - `outputs/runs/ts/<新批次名>/00_prepare/` 内 `context.md` 为汇总，`context.json` 记录实际参数、哈希与数量，同批 `logs/context.json` 记录状态。核对 `verified`，`all` 和 `eligible` 下的 `state` 与 `relation` 分别加总到各自的 `replies`。不把候选路径当作已恢复的评论树。

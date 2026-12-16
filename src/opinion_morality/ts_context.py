@@ -117,13 +117,27 @@ def classify(earlier: list[str], root: str, unknown: int, later: int) -> str:
     return "later_only" if later else "no_match"
 
 
+def validate_parent_rules(
+    empty_target_is_root: bool, nonempty_target_replies_only: bool, use_unique_reply_parent: bool
+) -> None:
+    if use_unique_reply_parent and not (empty_target_is_root and nonempty_target_replies_only):
+        raise ValueError(
+            "--use-unique-reply-parent requires --empty-target-is-root "
+            "and --nonempty-target-replies-only"
+        )
+
+
 def audit(
     nodes: list[Row],
     *,
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
+    use_unique_reply_parent: bool = False,
 ) -> list[Row]:
     """Compare same-discussion author matches; ties never establish temporal priority."""
+    validate_parent_rules(
+        empty_target_is_root, nonempty_target_replies_only, use_unique_reply_parent
+    )
     index = {r["record_id"]: r for r in nodes}
     by_author: dict[tuple[str, str], list[Row]] = defaultdict(list)
     threads: dict[str, list[Row]] = defaultdict(list)
@@ -209,6 +223,18 @@ def audit(
             }
             if empty_target_is_root:
                 result[rid]["confirmed_parent_id"] = root_id if state == "direct_root" else None
+            if use_unique_reply_parent:
+                # An unresolved ancestor does not invalidate the first hop.
+                parent = result[rid]["confirmed_parent_id"]
+                method = "direct_root" if parent is not None else None
+                if state == "single_reply":
+                    [parent] = earlier
+                    method = "inferred_unique_reply"
+                result[rid].update(
+                    parent_record_id=parent,
+                    parent_method=method,
+                    parent_placeholder=index[parent]["is_placeholder"] if parent else None,
+                )
     return [result[n["record_id"]] for n in nodes]
 
 
@@ -275,6 +301,12 @@ def summarize(rows: list[Row], by_post: dict[str, Row]) -> Row:
             direct_threads=len({r["root_record_id"] for r in direct}),
             unresolved=len(replies) - len(direct) - len(singles),
         )
+    if rows and "parent_record_id" in rows[0]:
+        stats.update(
+            assigned=sum(r["parent_record_id"] is not None for r in replies),
+            inferred_parent=sum(r["parent_method"] == "inferred_unique_reply" for r in replies),
+            parent_placeholder=sum(r["parent_placeholder"] is True for r in replies),
+        )
     return stats
 
 
@@ -284,6 +316,7 @@ def export(
     *,
     empty_target_is_root: bool = False,
     nonempty_target_replies_only: bool = False,
+    use_unique_reply_parent: bool = False,
 ) -> Row:
     nodes = load_nodes(sources)
     by_post = posts(sources["posts"], {r["contentId"]: r["content_type"] for r in nodes})
@@ -293,6 +326,7 @@ def export(
         nodes,
         empty_target_is_root=empty_target_is_root,
         nonempty_target_replies_only=nonempty_target_replies_only,
+        use_unique_reply_parent=use_unique_reply_parent,
     )
     if nonempty_target_replies_only and any(r["root_record_id"] in r["earlier_ids"] for r in rows):
         raise ValueError("Unexpected root among reply candidates")
@@ -300,6 +334,10 @@ def export(
     if empty_target_is_root:
         key = "confirmed_parent_id"
         table = table.set_column(table.column_names.index(key), key, table[key].cast(pa.string()))
+    if use_unique_reply_parent:
+        for key in ("parent_record_id", "parent_method", "parent_placeholder"):
+            dtype = pa.bool_() if key == "parent_placeholder" else pa.string()
+            table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
     for key in ("earlier_ids", "upstream_ids"):
         table = table.set_column(
             table.column_names.index(key),
@@ -325,6 +363,8 @@ def export(
         summary["empty_target_is_root"] = True
     if nonempty_target_replies_only:
         summary["nonempty_target_replies_only"] = True
+    if use_unique_reply_parent:
+        summary["use_unique_reply_parent"] = True
     return summary
 
 
@@ -333,6 +373,7 @@ def markdown(stats: Row) -> str:
     all_rows, eligible = stats["all"], stats["eligible"]
     current = stats.get("empty_target_is_root", False)
     replies_only = stats.get("nonempty_target_replies_only", False)
+    adopted = stats.get("use_unique_reply_parent", False)
     lines = [
         "# 唐山打人事件 · 标注上下文可恢复性",
         "",
@@ -402,7 +443,34 @@ def markdown(stats: Row) -> str:
             "author_missing": "焦点作者 ID 缺失",
         }
     )
-    if current:
+    if adopted:
+        lines += [
+            "",
+            "## 研究采用的直接父评论",
+            "",
+            "被回复作者 ID 为空时直接到根。非空时，若同根内该作者只有一条严格更早的其他回复，"
+            "且无同刻或时间不明的干扰，就采用该回复作为推定父评论。"
+            "即使上游中断，仍保留已识别的直接父评论。",
+            "",
+            "parent_record_id 记录两种规则采用的父记录，parent_method 区分判定方式。"
+            "confirmed_parent_id 仅记录空 ID 直接到根的关系。推定受已抓取记录范围限制。",
+        ]
+        section(
+            {
+                "confirmed": "空 ID 直接到根",
+                "inferred_parent": "唯一匹配，推定为父评论",
+                "unresolved": "未能识别直接父评论",
+            }
+        )
+        section(
+            {
+                "assigned": "已有直接父评论（含推定）",
+                "parent_placeholder": "其中直接父评论正文占位",
+                "direct_threads": "一级回复涉及的根讨论数",
+                "direct_blank_root": "一级回复中根评论正文占位",
+            }
+        )
+    elif current:
         lines += [
             "",
             "## 直接父评论的证据",
@@ -454,6 +522,8 @@ def markdown(stats: Row) -> str:
         "不以昵称、行序或时间最近代替证据。",
     ]
     states = dict(STATES)
+    if adopted:
+        states["single_reply"] = "唯一匹配，已采用为推定父评论"
     if replies_only:
         del states["single_root"]
         states["no_match"] = "同根内未见该作者的其他回复"
@@ -473,7 +543,7 @@ def markdown(stats: Row) -> str:
     )
     lines += [
         "",
-        "## 上游候选链",
+        "## 上游回溯路径" if adopted else "## 上游候选链",
         "",
         (
             "一级回复直接到根。其余按唯一候选逐级回溯，遇到缺失或歧义停止。"
@@ -512,8 +582,12 @@ def markdown(stats: Row) -> str:
         "## 标注使用建议",
         "",
         "人工和模型共用焦点、原帖、根讨论及同版事件背景。标明正文缺失和占位。"
-        "候选链供核查，未经确认不放入已证实父评论字段。"
-        "证据取自焦点评论。同根背景不代表作者评价对象。",
+        + (
+            "按 parent_record_id 取直接父评论，保留推定标记。父 ID 为空时只提供已知背景。"
+            if adopted
+            else "候选链供核查，未经确认不放入已证实父评论字段。"
+        )
+        + "证据取自焦点评论。同根背景不代表作者评价对象。",
         "",
         "逐条核查时以 context.parquet 的 record_id 回查清洗表和分层来源表，"
         "以 contentId 连接 post_coverage.parquet 的工作表和原帖行号。"
