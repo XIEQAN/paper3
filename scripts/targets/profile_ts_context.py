@@ -57,12 +57,18 @@ def run(
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
     prefer_first_level: bool = False,
+    nearest_same_depth: bool = False,
+    merge_same_parent: bool = False,
+    nearest_known_depth: bool = False,
 ) -> None:
     ts_context.validate_parent_rules(
         empty_target_is_root,
         nonempty_target_replies_only,
         use_unique_reply_parent,
         prefer_first_level,
+        nearest_same_depth,
+        merge_same_parent,
+        nearest_known_depth,
     )
     start = time.perf_counter()
     started = datetime.now(UTC)
@@ -109,6 +115,29 @@ def run(
                 first_level_source="user_confirmed_20261215",
                 parent_member_ids="strict_predecessors_for_inferred_first_level",
             )
+        if nearest_same_depth:
+            settings["input"]["relation_rules"].update(
+                nearest_same_depth="one_pass_after_first_level_known_depth_distinct_parents",
+                branch_time="last_strict_predecessor_per_parent",
+                branch_tie="leave_unresolved",
+                branch_source="user_confirmed_20261215",
+                parent_member_ids="strict_predecessors_in_selected_reply_node",
+            )
+        if merge_same_parent:
+            settings["input"]["relation_rules"].update(
+                same_parent_group=["known_parent_node_id", "known_author_id"],
+                same_parent_source="user_confirmed_20261215",
+                same_parent_selection="all_strict_predecessors_in_one_node_after_branch_pass",
+                same_parent_disconnected="retain_link_without_depth",
+            )
+        if nearest_known_depth:
+            settings["input"]["relation_rules"].update(
+                nearest_known_depth="one_pass_after_merge_all_candidate_depths_known",
+                nearest_time="last_strict_predecessor_per_node",
+                nearest_tie="leave_unresolved",
+                interaction_priority=False,
+                nearest_source="user_confirmed_20261216",
+            )
     elif empty_target_is_root:
         settings["input"]["relation_rules"] = {
             "scope": "ts_replies_only",
@@ -123,7 +152,10 @@ def run(
         + (" --empty-target-is-root" if empty_target_is_root else "")
         + (" --nonempty-target-replies-only" if nonempty_target_replies_only else "")
         + (" --use-unique-reply-parent" if use_unique_reply_parent else "")
-        + (" --prefer-first-level" if prefer_first_level else ""),
+        + (" --prefer-first-level" if prefer_first_level else "")
+        + (" --nearest-same-depth" if nearest_same_depth else "")
+        + (" --merge-same-parent" if merge_same_parent else "")
+        + (" --nearest-known-depth" if nearest_known_depth else ""),
         "settings": settings,
         "inputs": hashes,
         "started_utc": started.isoformat(),
@@ -155,6 +187,9 @@ def run(
             nonempty_target_replies_only=nonempty_target_replies_only,
             use_unique_reply_parent=use_unique_reply_parent,
             prefer_first_level=prefer_first_level,
+            nearest_same_depth=nearest_same_depth,
+            merge_same_parent=merge_same_parent,
+            nearest_known_depth=nearest_known_depth,
         )
         for key, field in (("all", "retained"), ("eligible", "eligible")):
             s = stats[key]
@@ -187,17 +222,56 @@ def run(
                 )
             ):
                 raise ValueError("Parent assignment mismatch")
+            extra = (
+                s.get("first_preferred", 0)
+                + s.get("branch_selected", 0)
+                + s.get("same_parent_selected", 0)
+                + s.get("nearest_selected", 0)
+            )
             if (
                 prefer_first_level
                 and s["nodes"]
                 and (
-                    s["tree_assigned"] != s["assigned"] + s["first_preferred"]
+                    s["tree_assigned"] != s["assigned"] + extra
+                    or s["tree_multiple"] + extra != s["state"].get("multiple", 0)
                     or s["tree_assigned"] + s["tree_unresolved"] != s["replies"]
                     or s["tree_second"] != s["depths_to_root"].get("2", 0) + s["first_preferred"]
                     or not s["reached"] <= s["tree_reached"] <= s["tree_assigned"]
                 )
             ):
                 raise ValueError("First-level assignment mismatch")
+            if (
+                nearest_same_depth
+                and s["nodes"]
+                and (
+                    s["branch_compared"] != s["branch_selected"] + s["branch_tied"]
+                    or s["branch_selected"] != sum(s["branch_child_depths"].values())
+                    or s["branch_tied"] > s["tree_multiple"]
+                )
+            ):
+                raise ValueError("Same-depth branch assignment mismatch")
+            if (
+                merge_same_parent
+                and s["nodes"]
+                and (
+                    sum(s["tree_depths"].values()) != s["tree_reached"]
+                    or s["same_parent_reached"] > s["same_parent_selected"]
+                    or s["same_parent_reached"] + s["same_parent_reconnected"] > s["tree_reached"]
+                )
+            ):
+                raise ValueError("Same-parent assignment mismatch")
+            if (
+                nearest_known_depth
+                and s["nodes"]
+                and (
+                    s["nearest_compared"] != s["nearest_selected"] + s["nearest_tied"]
+                    or s["nearest_selected"]
+                    != s["nearest_cross_selected"] + s["nearest_same_selected"]
+                    or s["nearest_tied"] > s["tree_multiple"]
+                    or s["nearest_selected"] + s["nearest_reconnected"] > s["tree_reached"]
+                )
+            ):
+                raise ValueError("Known-depth assignment mismatch")
         body = ts_context.markdown(stats)
         report.write_text(body, encoding="utf-8", newline="\n")
         if report.read_text(encoding="utf-8") != body or inputs(scope) != (
@@ -251,6 +325,21 @@ if __name__ == "__main__":
         action="store_true",
         help="Prefer a first-level node grouped by root and author in multiple matches.",
     )
+    parser.add_argument(
+        "--nearest-same-depth",
+        action="store_true",
+        help="Use the last earlier turn to compare distinct branches at one known depth.",
+    )
+    parser.add_argument(
+        "--merge-same-parent",
+        action="store_true",
+        help="Merge turns by known author and parent at all depths after the branch pass.",
+    )
+    parser.add_argument(
+        "--nearest-known-depth",
+        action="store_true",
+        help="Compare remaining nodes once after merging, when all candidate depths are known.",
+    )
     args = parser.parse_args()
     try:
         run(
@@ -260,6 +349,9 @@ if __name__ == "__main__":
             nonempty_target_replies_only=args.nonempty_target_replies_only,
             use_unique_reply_parent=args.use_unique_reply_parent,
             prefer_first_level=args.prefer_first_level,
+            nearest_same_depth=args.nearest_same_depth,
+            merge_same_parent=args.merge_same_parent,
+            nearest_known_depth=args.nearest_known_depth,
         )
     except (KeyError, OSError, ValueError) as exc:
         parser.error(str(exc))

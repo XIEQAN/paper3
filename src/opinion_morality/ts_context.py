@@ -124,7 +124,16 @@ def validate_parent_rules(
     nonempty_target_replies_only: bool,
     use_unique_reply_parent: bool,
     prefer_first_level: bool = False,
+    nearest_same_depth: bool = False,
+    merge_same_parent: bool = False,
+    nearest_known_depth: bool = False,
 ) -> None:
+    if nearest_known_depth and not merge_same_parent:
+        raise ValueError("--nearest-known-depth requires --merge-same-parent")
+    if merge_same_parent and not nearest_same_depth:
+        raise ValueError("--merge-same-parent requires --nearest-same-depth")
+    if nearest_same_depth and not prefer_first_level:
+        raise ValueError("--nearest-same-depth requires --prefer-first-level")
     if prefer_first_level and not use_unique_reply_parent:
         raise ValueError("--prefer-first-level requires --use-unique-reply-parent")
     if use_unique_reply_parent and not (empty_target_is_root and nonempty_target_replies_only):
@@ -132,6 +141,11 @@ def validate_parent_rules(
             "--use-unique-reply-parent requires --empty-target-is-root "
             "and --nonempty-target-replies-only"
         )
+
+
+def _group_id(kind: str, parent: str, author: str) -> str:
+    key = json.dumps([parent, author], separators=(",", ":"))
+    return kind + ":" + hashlib.sha256(key.encode()).hexdigest()
 
 
 def _add_tree_link(row: Row, nodes: dict[str, Row], prior: dict[str, Row]) -> None:
@@ -148,8 +162,7 @@ def _add_tree_link(row: Row, nodes: dict[str, Row], prior: dict[str, Row]) -> No
     elif method == "direct_root":
         depth = 1
         if author:
-            key = json.dumps([parent, author], separators=(",", ":"))
-            node_id = "first:" + hashlib.sha256(key.encode()).hexdigest()
+            node_id = _group_id("first", parent, author)
     elif method == "inferred_unique_reply":
         parent = prior[members[0]]["node_id"]
         previous_depth = prior[members[0]]["tree_depth"]
@@ -175,6 +188,152 @@ def _add_tree_link(row: Row, nodes: dict[str, Row], prior: dict[str, Row]) -> No
     )
 
 
+def _match_branches(rows: dict[str, Row], nodes: dict[str, Row]) -> None:
+    """Freeze eligibility after first-level preference, then compare branches once."""
+    by_depth: dict[int, list[Row]] = defaultdict(list)
+    for row in rows.values():
+        row.update(branch_count=None, branch_last_time=None)
+        if row["state"] != "multiple" or row["parent_node_id"] is not None:
+            continue
+        depths = {rows[i]["tree_depth"] for i in row["earlier_ids"]}
+        if len(depths) == 1 and None not in depths:
+            by_depth[depths.pop()].append(row)
+
+    # Process shallower groups first: their members may be parents of deeper candidates.
+    for depth in sorted(by_depth):
+        for row in by_depth[depth]:
+            branches: dict[str, list[str]] = defaultdict(list)
+            for i in row["earlier_ids"]:
+                parents = {rows[p]["node_id"] for p in rows[i]["parent_member_ids"]}
+                (parent,) = parents
+                branches[parent].append(i)
+            if len(branches) < 2:
+                continue
+            latest = {}
+            for parent, ids in branches.items():
+                ids.sort(key=lambda i: (nodes[i]["time"], i))
+                latest[parent] = nodes[ids[-1]]["time"]
+                if len(ids) > 1:
+                    group = _group_id("branch", parent, nodes[ids[0]]["author_id"])
+                    for i in ids:
+                        rows[i]["node_id"] = group
+            last = max(latest.values())
+            row.update(branch_count=len(branches), branch_last_time=last)
+            winners = [p for p, t in latest.items() if t == last]
+            if len(winners) != 1:
+                continue
+            members = branches[winners[0]]
+            row.update(
+                tree_method="inferred_nearest_branch",
+                parent_member_ids=members,
+                parent_has_placeholder=any(nodes[i]["is_placeholder"] for i in members),
+                tree_depth=depth + 1,
+            )
+
+    # Reconnect existing edges to merged nodes. Insertion order puts strict predecessors
+    # first in each discussion. Never add later members to an earlier focal reply.
+    for row in rows.values():
+        members = row["parent_member_ids"]
+        if members:
+            (row["parent_node_id"],) = {rows[i]["node_id"] for i in members}
+            if row["tree_depth"] is None:
+                parent_depth = rows[members[0]]["tree_depth"]
+                if parent_depth is not None:
+                    row["tree_depth"] = parent_depth + 1
+
+
+def _merge_same_parent(
+    rows: dict[str, Row], nodes: dict[str, Row], *, refresh_only: bool = False
+) -> None:
+    """Group by known parent and author. A group need not be connected to the root."""
+    # Within a thread all eligible predecessors have already been processed.
+    # Use temporary keys so a later sibling never changes an earlier matching decision.
+    groups: dict[tuple[str, str], str] = {}
+    keys: dict[str, str] = {}
+    for rid, row in rows.items():
+        keys[rid] = row["node_id"]
+        if not refresh_only:
+            row["same_parent_reconnected"] = False
+        if row["state"] in ("root", "direct_root"):
+            continue
+        candidates = row["earlier_ids"]
+        if (
+            not refresh_only
+            and row["state"] == "multiple"
+            and not row["parent_member_ids"]
+            and len({keys[i] for i in candidates}) == 1
+        ):
+            row.update(
+                tree_method="inferred_same_parent",
+                parent_member_ids=sorted(candidates, key=lambda i: (nodes[i]["time"], i)),
+                parent_has_placeholder=any(nodes[i]["is_placeholder"] for i in candidates),
+            )
+        members = row["parent_member_ids"]
+        if not members:
+            continue
+        (parent_key,) = {keys[i] for i in members}
+        author = nodes[rid]["author_id"]
+        if author:
+            keys[rid] = groups.setdefault((parent_key, author), rid)
+
+    # Keep singleton record IDs. Hash groups only once the final parent IDs are known.
+    sizes = Counter(keys.values())
+    for rid, row in rows.items():
+        members = row["parent_member_ids"]
+        if not members or row["state"] == "direct_root":
+            continue
+        (parent,) = {rows[i]["node_id"] for i in members}
+        row["parent_node_id"] = parent
+        if sizes[keys[rid]] > 1:
+            row["node_id"] = _group_id("branch", parent, nodes[rid]["author_id"])
+        depth = rows[members[0]]["tree_depth"]
+        if depth is not None and row["tree_depth"] is None:
+            row["tree_depth"] = depth + 1
+            if refresh_only:
+                row["nearest_reconnected"] = row["tree_method"] != "inferred_nearest_known"
+            else:
+                row["same_parent_reconnected"] = row["tree_method"] != "inferred_same_parent"
+
+
+def _match_known_depth(rows: dict[str, Row], nodes: dict[str, Row]) -> None:
+    """Compare the last eligible turns of distinct nodes, independently of interaction history."""
+    # Keep depths and node IDs fixed until all decisions in this pass have been made.
+    for row in rows.values():
+        row.update(
+            nearest_node_count=None,
+            nearest_last_time=None,
+            nearest_cross_depth=None,
+            nearest_reconnected=False,
+        )
+        if row["state"] != "multiple" or row["parent_node_id"] is not None:
+            continue
+        ids = row["earlier_ids"]
+        depths = {rows[i]["tree_depth"] for i in ids}
+        if None in depths or 1 in depths:
+            continue
+        by_node: dict[str, list[str]] = defaultdict(list)
+        for i in ids:
+            by_node[rows[i]["node_id"]].append(i)
+        if len(by_node) < 2:
+            continue
+        latest = {key: max(nodes[i]["time"] for i in group) for key, group in by_node.items()}
+        last = max(latest.values())
+        row.update(
+            nearest_node_count=len(by_node),
+            nearest_last_time=last,
+            nearest_cross_depth=len(depths) > 1,
+        )
+        winners = [key for key, t in latest.items() if t == last]
+        if len(winners) == 1:
+            members = sorted(by_node[winners[0]], key=lambda i: (nodes[i]["time"], i))
+            row.update(
+                tree_method="inferred_nearest_known",
+                parent_member_ids=members,
+                parent_has_placeholder=any(nodes[i]["is_placeholder"] for i in members),
+            )
+    _merge_same_parent(rows, nodes, refresh_only=True)
+
+
 def audit(
     nodes: list[Row],
     *,
@@ -182,6 +341,9 @@ def audit(
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
     prefer_first_level: bool = False,
+    nearest_same_depth: bool = False,
+    merge_same_parent: bool = False,
+    nearest_known_depth: bool = False,
 ) -> list[Row]:
     """Compare same-discussion author matches; ties never establish temporal priority."""
     validate_parent_rules(
@@ -189,6 +351,9 @@ def audit(
         nonempty_target_replies_only,
         use_unique_reply_parent,
         prefer_first_level,
+        nearest_same_depth,
+        merge_same_parent,
+        nearest_known_depth,
     )
     index = {r["record_id"]: r for r in nodes}
     by_author: dict[tuple[str, str], list[Row]] = defaultdict(list)
@@ -289,6 +454,12 @@ def audit(
                 )
             if prefer_first_level:
                 _add_tree_link(result[rid], index, result)
+    if nearest_same_depth:
+        _match_branches(result, index)
+    if merge_same_parent:
+        _merge_same_parent(result, index)
+    if nearest_known_depth:
+        _match_known_depth(result, index)
     return [result[n["record_id"]] for n in nodes]
 
 
@@ -371,9 +542,43 @@ def summarize(rows: list[Row], by_post: dict[str, Row]) -> Row:
             first_time_flag=sum(bool(r["same_time"] or r["unknown_time"]) for r in preferred),
             tree_assigned=assigned,
             tree_unresolved=len(replies) - assigned,
-            tree_multiple=stats["state"].get("multiple", 0) - len(preferred),
+            tree_multiple=sum(
+                r["state"] == "multiple" and r["parent_node_id"] is None for r in replies
+            ),
             tree_reached=sum(r["tree_depth"] is not None for r in replies),
             tree_second=sum(r["tree_depth"] == 2 for r in replies),
+        )
+    if rows and "branch_count" in rows[0]:
+        compared = [r for r in replies if r["branch_count"] is not None]
+        selected = [r for r in compared if r["tree_method"] == "inferred_nearest_branch"]
+        stats.update(
+            branch_compared=len(compared),
+            branch_selected=len(selected),
+            branch_tied=len(compared) - len(selected),
+            branch_merged=sum(len(r["earlier_ids"]) > r["branch_count"] for r in compared),
+            branch_selected_merged=sum(len(r["parent_member_ids"]) > 1 for r in selected),
+            branch_child_depths=dict(Counter(str(r["tree_depth"]) for r in selected)),
+        )
+    if rows and "same_parent_reconnected" in rows[0]:
+        same = [r for r in replies if r["tree_method"] == "inferred_same_parent"]
+        stats.update(
+            same_parent_selected=len(same),
+            same_parent_reached=sum(r["tree_depth"] is not None for r in same),
+            same_parent_reconnected=sum(r["same_parent_reconnected"] for r in replies),
+            tree_depths=dict(
+                Counter(str(r["tree_depth"]) for r in replies if r["tree_depth"] is not None)
+            ),
+        )
+    if rows and "nearest_node_count" in rows[0]:
+        compared = [r for r in replies if r["nearest_node_count"] is not None]
+        selected = [r for r in compared if r["tree_method"] == "inferred_nearest_known"]
+        stats.update(
+            nearest_compared=len(compared),
+            nearest_selected=len(selected),
+            nearest_cross_selected=sum(r["nearest_cross_depth"] for r in selected),
+            nearest_same_selected=sum(not r["nearest_cross_depth"] for r in selected),
+            nearest_tied=len(compared) - len(selected),
+            nearest_reconnected=sum(r["nearest_reconnected"] for r in replies),
         )
     return stats
 
@@ -386,6 +591,9 @@ def export(
     nonempty_target_replies_only: bool = False,
     use_unique_reply_parent: bool = False,
     prefer_first_level: bool = False,
+    nearest_same_depth: bool = False,
+    merge_same_parent: bool = False,
+    nearest_known_depth: bool = False,
 ) -> Row:
     nodes = load_nodes(sources)
     by_post = posts(sources["posts"], {r["contentId"]: r["content_type"] for r in nodes})
@@ -397,6 +605,9 @@ def export(
         nonempty_target_replies_only=nonempty_target_replies_only,
         use_unique_reply_parent=use_unique_reply_parent,
         prefer_first_level=prefer_first_level,
+        nearest_same_depth=nearest_same_depth,
+        merge_same_parent=merge_same_parent,
+        nearest_known_depth=nearest_known_depth,
     )
     if nonempty_target_replies_only and any(r["root_record_id"] in r["earlier_ids"] for r in rows):
         raise ValueError("Unexpected root among reply candidates")
@@ -414,6 +625,16 @@ def export(
             ("tree_method", pa.string()),
             ("tree_depth", pa.int64()),
             ("parent_has_placeholder", pa.bool_()),
+        ):
+            table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
+    if nearest_same_depth:
+        for key, dtype in (("branch_count", pa.int64()), ("branch_last_time", pa.timestamp("us"))):
+            table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
+    if nearest_known_depth:
+        for key, dtype in (
+            ("nearest_node_count", pa.int64()),
+            ("nearest_last_time", pa.timestamp("us")),
+            ("nearest_cross_depth", pa.bool_()),
         ):
             table = table.set_column(table.column_names.index(key), key, table[key].cast(dtype))
     lists = ["earlier_ids", "upstream_ids"]
@@ -448,6 +669,12 @@ def export(
         summary["use_unique_reply_parent"] = True
     if prefer_first_level:
         summary["prefer_first_level"] = True
+    if nearest_same_depth:
+        summary["nearest_same_depth"] = True
+    if merge_same_parent:
+        summary["merge_same_parent"] = True
+    if nearest_known_depth:
+        summary["nearest_known_depth"] = True
     return summary
 
 
@@ -458,6 +685,7 @@ def markdown(stats: Row) -> str:
     replies_only = stats.get("nonempty_target_replies_only", False)
     adopted = stats.get("use_unique_reply_parent", False)
     tree = stats.get("prefer_first_level", False)
+    nearest = stats.get("nearest_same_depth", False)
     lines = [
         "# 唐山打人事件 · 标注上下文可恢复性",
         "",
@@ -508,7 +736,7 @@ def markdown(stats: Row) -> str:
 
     def section(items: dict[str, str], field: str = "") -> None:
         lines.extend(["", "| 项目 | 全量 | 非占位 |", "| --- | ---: | ---: |"])
-        a, b = (s[field] if field else s for s in (all_rows, eligible))
+        a, b = (s.get(field, {}) if field else s for s in (all_rows, eligible))
         for key, label in items.items():
             lines.append(f"| {label} | {a.get(key, 0):,} | {b.get(key, 0):,} |")
 
@@ -530,12 +758,69 @@ def markdown(stats: Row) -> str:
     if tree:
         lines += [
             "",
-            "## 评论树的一级节点优先结果",
+            "## 评论树的节点匹配结果" if nearest else "## 评论树的一级节点优先结果",
             "",
             "同一根下同一已知作者的一级回复合并成一个节点。存在多个更早候选时，"
             "优先关联被回复作者的一级节点。只采用严格早于焦点的成员，保留同刻及时间不明标记。"
             "按回复记录计数。合并、时间标记等分项有重叠。",
         ]
+        if nearest:
+            timing_note = "本轮新恢复的层级不触发第二轮选择。以下均为研究推定。"
+            if stats.get("nearest_known_depth"):
+                timing_note = "此处统计同父合并前的首次比较。"
+            elif stats.get("merge_same_parent"):
+                timing_note = "仅做一轮时间选择。以下均为研究推定。"
+            lines += [
+                "",
+                "在一级优先后，仅比较候选层级均已知、同层且分属不同父节点的回复。"
+                "每个分支取焦点之前的最后发言时间。跨分支最近时间并列时保留歧义。" + timing_note,
+            ]
+            section(
+                {
+                    "branch_compared": "同层不同父节点，参与比较",
+                    "branch_merged": "其中至少一个分支有多条候选",
+                    "branch_selected": "按时间推定父节点",
+                    "branch_selected_merged": "其中选中的父节点含多条发言",
+                    "branch_tied": "最近时间跨分支并列，未选定",
+                }
+            )
+            levels = sorted(all_rows["branch_child_depths"], key=int)
+            if levels:
+                section({d: f"本轮时间匹配新增 {d} 级回复" for d in levels}, "branch_child_depths")
+        if stats.get("merge_same_parent"):
+            lines += [
+                "",
+                "同一已知作者在同一已知父节点下的发言合为一个节点。"
+                "全部严格更早的候选归入同一节点时，采用该节点作为推定父节点。"
+                "上游中断时只保留关联，层级留空。下游接通单列。",
+            ]
+            section(
+                {
+                    "same_parent_selected": "同父合并新增父节点关联",
+                    "same_parent_reached": "其中可沿父节点到根",
+                    "same_parent_reconnected": "另有原已选父的下游回复接通至根",
+                }
+            )
+            if stats.get("nearest_known_depth"):
+                lines += [
+                    "",
+                    "同父合并后，仍有多个候选节点且候选层级均已知时，"
+                    "按焦点之前最后发言的时间选择唯一最近节点。既往互动不改变选择。"
+                    "仅按合并完成时的层级比较一次，跨节点最近时间并列时留空。",
+                ]
+                section(
+                    {
+                        "nearest_compared": "同父合并后参与时间比较",
+                        "nearest_selected": "本轮新增推定父节点",
+                        "nearest_cross_selected": "其中候选跨层",
+                        "nearest_same_selected": "其中候选同层",
+                        "nearest_tied": "最近时间跨节点并列",
+                        "nearest_reconnected": "另有原已选父的回复接通至根",
+                    }
+                )
+            levels = sorted(all_rows["tree_depths"], key=int)
+            if levels:
+                section({d: f"累计 {d} 级回复" for d in levels}, "tree_depths")
         section(
             {
                 "first_preferred": "多候选中新增一级父节点关联",
@@ -625,7 +910,13 @@ def markdown(stats: Row) -> str:
             else "在同一根讨论内按被回复作者 ID 查找严格早于焦点的发言，排除自身。"
         )
         + "同刻和未知时间不打破并列。已找到多个更早候选时归入多候选。"
-        "不以昵称、行序或时间最近代替证据。",
+        + (
+            "本表保留选择父节点前的候选状态。时间就近的适用范围见上文的节点匹配结果。"
+            if stats.get("nearest_known_depth")
+            else "本表保留选择父节点前的候选状态。时间就近仅用于上文的同层分支比较。"
+            if nearest
+            else "不以昵称、行序或时间最近代替证据。"
+        ),
     ]
     states = dict(STATES)
     if adopted:

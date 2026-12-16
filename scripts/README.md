@@ -13,7 +13,7 @@
 | `uv run --locked python scripts/targets/profile_ts_texts.py --run-id <新批次名> --root-run-id <根评论批次名> --reply-run-id <回复批次名>` | 只读统计唐山两批焦点评论原文，自动初始化新批次，核对两批清单及其关联。 |
 | `uv run --locked python scripts/targets/clean_ts_texts.py --run-id <新批次名> --profile-run-id <已核验摸底批次名>` | 原文保留，单列清洗正文、占位标记、字符回查位置和删除记录。每条根评论与回复均保留。 |
 | `uv run --locked python scripts/targets/prepare_ts_eligibility.py --run-id <新批次名> --clean-run-id <已核验清洗批次名>` | 准备非占位 ID 清单。保留全量节点及历史资格列，不执行模型或抽样。 |
-| `uv run --locked python scripts/targets/profile_ts_context.py --run-id <新批次名> --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent --prefer-first-level` | [唐山标注上下文摸底](#唐山标注上下文摸底)。空 ID 直接到根，非空 ID 推定唯一匹配，多候选优先一级节点。 |
+| `uv run --locked python scripts/targets/profile_ts_context.py --run-id <新批次名> --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent --prefer-first-level --nearest-same-depth --merge-same-parent --nearest-known-depth` | [唐山标注上下文摸底](#唐山标注上下文摸底)。空 ID 直接到根，非空 ID 推定唯一匹配，多候选优先一级节点，同层不同分支按时间就近，各层同父合并后，对层级全部已知的剩余多节点候选统一按时间就近。 |
 
 事件代码为 `ts` 唐山、`xa` 西安、`xz` 徐州。批次名限 1–48 位小写字母、数字、下划线和短横线，以字母或数字开头，不使用系统保留名。已有路径会阻止初始化。中断后先查现存文件，保留未完成记录，再决定补跑或换编号。
 
@@ -64,11 +64,17 @@
 
 ## 唐山标注上下文摸底
 
-当前执行 `uv run --locked python scripts/targets/profile_ts_context.py --run-id context_first_20261215 --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent --prefer-first-level`。复跑更换 `--run-id`。脚本自行初始化，拒绝覆盖。上游清单固定非占位 ID、清洗正文、根评论、回复、来源及唐山原帖表。前后均校验原件与上游哈希。
+当前执行 `uv run --locked python scripts/targets/profile_ts_context.py --run-id context_nearest_20261216 --eligibility-run-id eligibility_20261213 --empty-target-is-root --nonempty-target-replies-only --use-unique-reply-parent --prefer-first-level --nearest-same-depth --merge-same-parent --nearest-known-depth`。复跑更换 `--run-id`。脚本自行初始化，拒绝覆盖。上游清单固定非占位 ID、清洗正文、根评论、回复、来源及唐山原帖表。前后均校验原件与上游哈希。
 
 前两项规则分别处理空值直接到根和非空时排除根评论。`--use-unique-reply-parent` 采用无时间歧义的唯一更早回复。`--prefer-first-level` 依赖前三项，将同根同一已知作者的一级回复合为一个节点。多候选中优先取该作者的一级节点，用 `parent_member_ids` 回查该焦点之前的发言。单条原始记录、候选及其判定字段仍保留。
 
-省略 `--prefer-first-level` 可复现 `context_parent_20261215`。再省略 `--use-unique-reply-parent` 可复现 `context_reply_20261215`，仅用 `--empty-target-is-root` 可复现 `context_root_20261214`，四项均省略可复现 `context_20261214`。
+`--nearest-same-depth` 依赖前四项。在一级优先后的候选集合中，只比较层级均已知、同层且分属不同直接父节点的候选。同一作者同父的候选作为一个节点，以严格早于焦点的最后发言时间比较。跨分支并列时不选。只选择一轮，已连通的下游路径重新计算层级。
+
+`--merge-same-parent` 依赖前五项。按各讨论中的时间顺序处理，将同一已知作者在同一非空直接父节点下的发言归为一组。所有严格更早候选归于同一组时推定该组为父节点，沿既有父链恢复下游层级，不追加分支时间匹配。保留上游中断的直接关系，按 `tree_depth` 统计最终层级。
+
+`--nearest-known-depth` 依赖前六项。保留此前的选择。对合并后仍有多个候选节点且所有候选层级已知的回复，无论同层、跨层或既往互动如何，取焦点前最后发言时间唯一最近的节点。最近时间跨节点并列留空。仅对本轮开始时符合条件的回复选择一次，刷新同父分组和已有路径，不对新接通的候选再次选父。
+
+省略 `--nearest-known-depth` 可复现 `context_same_parent_20261216`。再省略 `--merge-same-parent` 可复现 `context_branch_20261215`。再省略 `--nearest-same-depth` 可复现 `context_first_20261215`。再省略 `--prefer-first-level` 可复现 `context_parent_20261215`。再省略 `--use-unique-reply-parent` 可复现 `context_reply_20261215`，仅用 `--empty-target-is-root` 可复现 `context_root_20261214`，七项均省略可复现 `context_20261214`。
 
 - `data/interim/ts/<新批次名>/context.parquet` 保留每个焦点的讨论归属、候选列表和中断原因。`post_coverage.parquet` 每个匹配原帖一行。按[数据字典](../docs/data_dictionary.md#唐山标注上下文摸底)回查。
 - `outputs/runs/ts/<新批次名>/00_prepare/` 内 `context.md` 为汇总，`context.json` 记录实际参数、哈希与数量，同批 `logs/context.json` 记录状态。核对 `verified`，`all` 和 `eligible` 下的 `state` 与 `relation` 分别加总到各自的 `replies`。不把候选路径当作已恢复的评论树。

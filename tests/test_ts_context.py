@@ -230,6 +230,241 @@ def test_first_level_precedence_groups_only_prior_members_under_same_root():
     assert stats["tree_assigned"] == stats["assigned"] + 3
 
 
+BRANCH_RULES = dict(
+    empty_target_is_root=True,
+    nonempty_target_replies_only=True,
+    use_unique_reply_parent=True,
+    prefer_first_level=True,
+    nearest_same_depth=True,
+)
+
+
+def test_nearest_branch_uses_last_prior_member_and_preserves_history():
+    nodes = [
+        node("r", "a", 0),
+        node("left", "b", 1),
+        node("right", "c", 2),
+        node("older", "a", 3, "b"),
+        node("initial", "d", 4, "a"),
+        node("other", "a", 5, "c"),
+        node("before", "e", 6, "a"),
+        node("newer", "a", 7, "b", blank=True),
+        node("same", "a", 7, "b"),
+        node("focus", "f", 8, "a"),
+        node("future", "a", 9, "c"),
+        node("child", "g", 9, "f"),
+        node("later", "h", 10, "a"),
+    ]
+    with pytest.raises(ValueError, match="requires"):
+        audit(nodes, nearest_same_depth=True)
+    rows = audit(nodes[::-1], **BRANCH_RULES)
+    r = {row["record_id"]: row for row in rows}
+    assert r["initial"]["parent_member_ids"] == ["older"]
+    assert r["initial"]["parent_node_id"] == r["newer"]["node_id"] == r["older"]["node_id"]
+    assert r["before"]["parent_member_ids"] == ["other"]
+    assert r["before"]["parent_node_id"] == r["future"]["node_id"]
+    focus = r["focus"]
+    assert focus["tree_method"] == "inferred_nearest_branch" and focus["tree_depth"] == 3
+    assert focus["branch_count"] == 2 and focus["branch_last_time"] == nodes[7]["time"]
+    assert focus["parent_member_ids"] == ["older", "newer", "same"]
+    assert focus["parent_node_id"] == r["same"]["node_id"] and focus["parent_has_placeholder"]
+    assert focus["parent_record_id"] is None and focus["state"] == "multiple"
+    assert r["child"]["tree_depth"] == 4
+    assert r["later"]["parent_member_ids"] == ["other", "future"]
+    s = summarize(rows, {"01": dict(has_title=True, has_body=True, body_chars=1)})
+    assert s["branch_selected"] == 3 and s["branch_child_depths"] == {"3": 3}
+    assert s["branch_merged"] == s["branch_selected_merged"] == 2
+
+
+def test_nearest_branch_leaves_ties_mixed_depth_and_incomplete_sets_unassigned():
+    nodes = [
+        node("r", "root", 0),
+        node("left", "b", 1),
+        node("right", "c", 2),
+        node("older", "a", 3, "b"),
+        node("other", "a", 3, "c"),
+        node("tied", "d", 4, "a"),
+        node("one", "e", 5, "b"),
+        node("two", "e", 6, "b"),
+        node("same_parent", "g", 7, "e"),
+        node("unknown", "a", None, "c"),
+        node("winner", "f", 8, "b"),
+        node("extra", "f", 9, "c"),
+        node("first_match", "k", 10, "f"),
+        node("level2", "j", 11, "b"),
+        node("resolved", "k", 12, "j"),
+        node("incomplete", "h", 13, "k"),
+        node("third", "e", 12, "b"),
+        node("deep", "e", 13, "j"),
+        node("mixed", "i", 14, "e"),
+    ]
+    rows = audit(nodes, **BRANCH_RULES)
+    r = {row["record_id"]: row for row in rows}
+    assert r["tied"]["branch_count"] == 2
+    assert r["first_match"]["tree_depth"] == 3
+    assert r["resolved"]["tree_depth"] == r["deep"]["tree_depth"] == 3
+    assert r["incomplete"]["branch_count"] is None
+    for key in ("tied", "same_parent", "incomplete", "mixed"):
+        assert r[key]["parent_node_id"] is None and not r[key]["parent_member_ids"]
+    s = summarize(rows, {"01": dict(has_title=True, has_body=True, body_chars=1)})
+    assert s["branch_tied"] == 1
+
+
+def test_same_parent_merges_recursively_and_keeps_only_prior_evidence():
+    nodes = [
+        node("r", "a", 0),
+        node("b", "b", 1),
+        node("c1", "c", 2, "b"),
+        node("d1", "d", 3, "c"),
+        node("c2", "c", 4, "b", blank=True),
+        node("d2", "d", 5, "c"),
+        node("c3", "c", 5, "b"),
+        node("e", "e", 6, "d"),
+        node("f", "f", 7, "e"),
+        node("c4", "c", 8, "b"),
+        node("x", None, 9, "b"),
+        node("y", None, 10, "b"),
+    ]
+    with pytest.raises(ValueError, match="requires"):
+        audit(nodes, merge_same_parent=True)
+    baseline = audit(nodes, **BRANCH_RULES)
+    rows = audit(nodes, **BRANCH_RULES, merge_same_parent=True)
+    reverse = audit(nodes[::-1], **BRANCH_RULES, merge_same_parent=True)[::-1]
+    # The original candidate list preserves input order. The chosen members are ordered by time.
+    for left, right in zip(rows, reverse, strict=True):
+        assert sorted(left["earlier_ids"]) == sorted(right["earlier_ids"])
+        assert left == {**right, "earlier_ids": left["earlier_ids"]}
+    for old, new in zip(baseline, rows, strict=True):
+        for key in ("parent_record_id", "state", "upstream_ids", "confirmed_parent_id"):
+            assert old[key] == new[key]
+    r = {row["record_id"]: row for row in rows}
+    assert len({r[i]["node_id"] for i in ("c1", "c2", "c3", "c4")}) == 1
+    assert r["d1"]["node_id"] == r["d2"]["node_id"] == r["e"]["parent_node_id"]
+    assert r["d1"]["parent_member_ids"] == ["c1"]
+    assert r["d2"]["parent_member_ids"] == ["c1", "c2"]
+    assert r["d2"]["same_time"] == 1 and r["d2"]["parent_has_placeholder"]
+    assert r["e"]["parent_member_ids"] == ["d1", "d2"]
+    assert r["e"]["tree_method"] == r["d2"]["tree_method"] == "inferred_same_parent"
+    assert r["e"]["tree_depth"] == 4 and r["f"]["tree_depth"] == 5
+    assert r["x"]["node_id"] != r["y"]["node_id"]
+    s = summarize(rows, {"01": dict(has_title=True, has_body=True, body_chars=1)})
+    assert s["same_parent_selected"] == s["same_parent_reached"] == 2
+    assert s["same_parent_reconnected"] == 1 and s["tree_depths"]["5"] == 1
+
+
+def test_same_parent_keeps_distinct_branches_levels_and_unresolved_parents_separate():
+    rows = audit(
+        [
+            node("r", "a", 0),
+            node("b", "b", 1),
+            node("other", "other", 2),
+            node("c", "c", 3, "b"),
+            node("d", "d", 4, "c"),
+            node("deep", "c", 5, "d"),
+            node("cross", "e", 6, "c"),
+            node("left", "g", 7, "b"),
+            node("right", "g", 7, "other"),
+            node("tie", "h", 8, "g"),
+            node("unknown", "i", 9, "missing"),
+            node("j1", "j", 10, "i"),
+            node("j2", "j", 11, "i"),
+            node("local", "k", 12, "j"),
+            node("u", "u", 13, "missing"),
+            node("u2", "u", 14, "missing"),
+            node("no_parent", "v", 15, "u"),
+        ],
+        **BRANCH_RULES,
+        merge_same_parent=True,
+    )
+    r = {row["record_id"]: row for row in rows}
+    for a, b, child in (("c", "deep", "cross"), ("left", "right", "tie"), ("u", "u2", "no_parent")):
+        assert r[a]["node_id"] != r[b]["node_id"]
+        assert r[child]["parent_node_id"] is None and r[child]["tree_depth"] is None
+    assert r["local"]["parent_node_id"] == r["j1"]["node_id"] == r["j2"]["node_id"]
+    assert r["local"]["tree_depth"] is None
+    assert r["local"]["tree_method"] == "inferred_same_parent"
+
+
+KNOWN_RULES = {**BRANCH_RULES, "merge_same_parent": True, "nearest_known_depth": True}
+
+
+def test_nearest_known_depth_beats_interaction_without_leaking_later_members():
+    nodes = [
+        node("r", "a", 0),
+        node("b", "b", 1),
+        node("older", "a", 2, "b"),
+        node("recent", "a", 3, "a"),
+        node("f", "b", 4, "a"),
+        node("first", "other", 5, "b"),
+        node("fresh", "e", 6, "a"),
+        node("child", "g", 7, "e"),
+        node("again", "e", 8, "a"),
+        node("pending", "h", 9, "e"),
+    ]
+    with pytest.raises(ValueError, match="requires"):
+        audit(nodes, nearest_known_depth=True)
+    values = audit(nodes[::-1], **KNOWN_RULES)
+    rows = {row["record_id"]: row for row in values}
+    assert rows["older"]["parent_member_ids"] == ["b"]
+    for rid in ("f", "fresh", "again"):
+        row = rows[rid]
+        assert row["tree_method"] == "inferred_nearest_known"
+        assert row["parent_member_ids"] == ["recent"] and row["tree_depth"] == 4
+        assert row["nearest_node_count"] == 2 and row["nearest_cross_depth"]
+        assert row["nearest_last_time"] == nodes[3]["time"]
+        assert row["parent_record_id"] is None and row["state"] == "multiple"
+    assert rows["first"]["tree_method"] == "inferred_first_level"
+    assert rows["first"]["parent_member_ids"] == ["b"]
+    assert rows["child"]["parent_member_ids"] == ["fresh"]
+    assert rows["child"]["parent_node_id"] == rows["again"]["node_id"] == rows["fresh"]["node_id"]
+    assert rows["child"]["tree_depth"] == 5 and rows["child"]["nearest_reconnected"]
+    assert rows["pending"]["tree_depth"] is None and rows["pending"]["nearest_last_time"] is None
+    stats = summarize(values, {"01": dict(has_title=True, has_body=True, body_chars=1)})
+    assert stats["nearest_selected"] == stats["nearest_cross_selected"] == 3
+    assert stats["nearest_reconnected"] == 1
+
+
+def test_nearest_known_depth_uses_merged_node_time_and_skips_unknown_or_tied_nodes():
+    nodes = [
+        node("r", "root", 0),
+        node("b", "b", 1),
+        node("s", "s", 2, "b"),
+        node("d", "a", 3, "s"),
+        node("x", "a", 4, "b"),
+        node("y", "a", 4, "b", blank=True),
+        node("focus", "f", 5, "a"),
+        node("late", "a", 5, "s"),
+        node("t1", "c", 6, "s"),
+        node("t2", "c", 6, "b"),
+        node("tie", "t", 7, "c"),
+        node("unknown", "a", 8, "missing"),
+        node("end", "z", 9, "a"),
+    ]
+    rows = {row["record_id"]: row for row in audit(nodes, **KNOWN_RULES)}
+    focus = rows["focus"]
+    assert focus["parent_member_ids"] == ["x", "y"] and focus["parent_has_placeholder"]
+    assert focus["tree_depth"] == 3 and focus["same_time"] == 1
+    assert rows["tie"]["nearest_node_count"] == 2 and rows["tie"]["parent_node_id"] is None
+    assert rows["end"]["nearest_node_count"] is None and rows["end"]["parent_node_id"] is None
+
+
+def test_nearest_known_depth_also_covers_same_depth_after_parent_merge():
+    nodes = [
+        node("r", "root", 0),
+        node("b", "b", 1),
+        node("x1", "x", 2, "b"),
+        node("x2", "x", 3, "b"),
+        node("y", "y", 4, "b"),
+        node("left", "a", 5, "y"),
+        node("right", "a", 6, "x"),
+        node("focus", "f", 7, "a"),
+    ]
+    focus = audit(nodes, **KNOWN_RULES)[-1]
+    assert focus["branch_count"] is None and focus["nearest_node_count"] == 2
+    assert focus["nearest_cross_depth"] is False and focus["tree_depth"] == 4
+    assert focus["parent_member_ids"] == ["right"]
+
+
 def test_post_coverage(tmp_path):
     path = tmp_path / "book.xlsx"
     wb = Workbook()

@@ -259,6 +259,46 @@ def test_fresh_cli_batch_and_pinned_inputs(tmp_path):
     assert top["parent_member_ids"] == [top["root_record_id"]]
     assert top["tree_depth"] == 1 and top["parent_node_id"] == top["root_record_id"]
     assert subprocess.run(first, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "branches"
+    branches = [*context, "--nearest-same-depth"]
+    assert subprocess.run(branches, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/branches").exists()
+    branches.extend(first[len(context) :])
+    subprocess.run(branches, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/branches/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--nearest-same-depth" in result["command"]
+    assert result["counts"]["all"]["branch_selected"] == 0
+    assert "最后发言时间" in (stage / "context.md").read_text(encoding="utf-8")
+    table = pq.read_table(tmp_path / "data/interim/ts/branches/context.parquet")
+    assert table["branch_last_time"].null_count == len(table)
+    assert subprocess.run(branches, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "same_parent"
+    merged = [*context, "--merge-same-parent"]
+    assert subprocess.run(merged, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/same_parent").exists()
+    merged.extend(branches[len(context) :])
+    subprocess.run(merged, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/same_parent/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--merge-same-parent" in result["command"]
+    assert result["counts"]["all"]["same_parent_selected"] == 0
+    assert result["counts"]["all"]["tree_depths"] == {"1": 1}
+    assert "同父合并" in (stage / "context.md").read_text(encoding="utf-8")
+    assert subprocess.run(merged, cwd=tmp_path, check=False).returncode != 0
+    context[-1] = "nearest_known"
+    nearest = [*context, "--nearest-known-depth"]
+    assert subprocess.run(nearest, cwd=tmp_path, check=False).returncode != 0
+    assert not (tmp_path / "outputs/runs/ts/nearest_known").exists()
+    nearest.extend(merged[len(context) :])
+    subprocess.run(nearest, cwd=tmp_path, check=True)
+    stage = tmp_path / "outputs/runs/ts/nearest_known/00_prepare"
+    result = json.loads((stage / "context.json").read_text(encoding="utf-8"))
+    assert result["status"] == "verified" and "--nearest-known-depth" in result["command"]
+    assert result["settings"]["input"]["relation_rules"]["interaction_priority"] is False
+    assert result["counts"]["all"]["nearest_selected"] == 0
+    assert "既往互动" in (stage / "context.md").read_text(encoding="utf-8")
+    assert subprocess.run(nearest, cwd=tmp_path, check=False).returncode != 0
     (tmp_path / "data/processed/ts/scope/eligible_ids.parquet").write_bytes(b"mismatch")
     context[-1] = "bad_scope"
     assert subprocess.run(context, cwd=tmp_path, check=False).returncode != 0

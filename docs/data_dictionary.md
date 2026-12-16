@@ -177,7 +177,7 @@
 
 ### 唐山标注上下文摸底
 
-[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_first_20261215`。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
+[生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -186,15 +186,19 @@
 | `root_record_id`、`root_placeholder`、`is_placeholder` | 所属根记录、根是否占位和焦点是否占位。只限制焦点时仍保留全部节点作为关系证据。 |
 | `author_missing`、`time_missing`、`has_target_name`、`target_relation` | 焦点作者 ID 或时间缺失、被回复者有无展示名、被回复作者与根作者的 ID 对比。无被回复作者 ID 优先单列。 |
 | `only_root_before` | 时间可比较且焦点为唯一最早回复，根严格早于它。只代表库内时序，不证明直接关系。 |
-| `earlier_ids`、`same_time`、`unknown_time`、`later` | 被回复作者 ID 非空时，统计同根中该作者严格更早的回复 ID 列表、同刻数、时间无法比较数和后发数。四项均排除根评论和焦点自身，保留根作者的其他回复。不按昵称、行序或最近时间推断。 |
+| `earlier_ids`、`same_time`、`unknown_time`、`later` | 被回复作者 ID 非空时，统计同根中该作者严格更早的回复 ID 列表、同刻数、时间无法比较数和后发数。四项均排除根评论和焦点自身，保留根作者的其他回复。不按昵称、行序或时间远近删减候选。 |
 | `state`、`confirmed_parent_id` | 仅 `level=reply` 且 `reply_to_author_id` 为空时记 `direct_root`，确定父 ID 为 `root_record_id`。`target_relation=missing_target` 记录来源字段为空，关系已确定。其余确定父 ID 留空。根为 `root`。非空 ID 有多个更早候选时记 `multiple`，否则依次区分同刻或时间不明（`uncertain_time`）、唯一推断候选（`single_reply`）、仅后发（`later_only`）、无匹配（`no_match`）。`single_root` 只在历史批次出现。 |
 | `parent_record_id`、`parent_method` | 研究采用的直接父记录文本 ID 和依据。空 ID 的一级回复取根记录，记 `direct_root`。非空 ID 仅在 `state=single_reply` 时取唯一更早的其他回复，记 `inferred_unique_reply`。按父记录 ID 连接清洗表的 `record_id`。上游中断时仍采用已识别的直接父记录。根和未识别父评论的回复两列均为空，可按 `state` 区分原因。 |
 | `parent_placeholder` | 直接父记录正文是否占位。父记录未指定时为空。占位时保留关系，不用占位词作证据。 |
 | `upstream_ids`、`stop`、`upstream_placeholder` | 按研究采用的父记录由近及远回溯，记录路径、终止状态及任一上游节点有无占位。仅在回复范围内统计 `stop=root`。一级回复直接到根，其他到根路径均含推断。不能把路径长度直接当成已证实层级。 |
-| `node_id` | 树节点 ID。一级评论按同一根记录和已知发言作者分组，使用 `first:` 加两者组成的 JSON 数组的 SHA-256。缺失作者的一级评论和其他记录沿用记录 ID。合并只改变树上的节点归属。 |
-| `parent_node_id`、`tree_method` | 树上直接父节点及依据。沿用 `direct_root` 和 `inferred_unique_reply`，新增 `inferred_first_level` 表示 `multiple` 中优先取该作者严格更早的一级节点。无一级候选的多候选仍待定。原始 `state`、`parent_record_id` 和 `upstream_ids` 等列保留合并前的记录关系。 |
-| `parent_member_ids`、`parent_has_placeholder` | 本次直接父节点的可用成员记录 ID，及其中是否含占位。直接到根时为根 ID 列表。推定一级父节点时只列严格早于焦点的成员，按时间排序，同刻成员按记录 ID 稳定展示。依次回查正文并跳过占位，不补入同节点的后发成员。无父节点时为空列表和空值。 |
+| `node_id` | 树节点 ID。一级评论按同一根记录和已知发言作者分组，使用 `first:` 加两者组成的 JSON 数组的 SHA-256。一级以下直接父节点相同且作者 ID 相同的多条发言用 `branch:` 加直接父节点 ID 与作者 ID 数组的同类摘要。未分组的记录沿用记录 ID。合并只改变树上的节点归属。 |
+| `parent_node_id`、`tree_method` | 树上直接父节点及依据。沿用 `direct_root` 和 `inferred_unique_reply`，新增 `inferred_first_level` 表示 `multiple` 中优先取该作者严格更早的一级节点。`inferred_nearest_branch` 表示一级优先后，候选层级均已知且相同，在不同父节点下按时间就近选定。`inferred_same_parent` 表示分支匹配后全部严格更早候选归入一个节点，即使上游中断也保留这一步关联。`inferred_nearest_known` 表示同父合并后在层级均已知的多个节点中按时间推定。原始 `state`、`parent_record_id` 和 `upstream_ids` 等列保留合并前的记录关系。 |
+| `parent_member_ids`、`parent_has_placeholder` | 本次直接父节点的可用成员记录 ID，及其中是否含占位。直接到根时为根 ID 列表。推定父节点时只列严格早于焦点的成员，按时间排序，同刻成员按记录 ID 稳定展示。依次回查正文并跳过占位，不补入同节点的后发成员。无父节点时为空列表和空值。 |
+| `branch_count`、`branch_last_time` | 本轮参与比较的不同分支数，以及各分支严格早于焦点的最后发言时间中的最大值。跨分支并列时保留这两列，父节点和判定方式留空。同分支并列保留所有成员。未比较的两列为空。本轮仅按一级优先后当时已知的层级选择一次。 |
 | `tree_depth` | 按树关系可到根时的推定层级，根为 0，一级为 1。上游中断留空。精确父评论及树深度均无平台原生字段。 |
+| `same_parent_reconnected` | 原已有父节点、上游中断的回复因本轮同父合并接通至根时为真。新增直接关联由 `tree_method` 单独标记。 |
+| `nearest_node_count`、`nearest_last_time`、`nearest_cross_depth` | 同父合并后参与统一时间比较的不同候选节点数、严格早于焦点的最近发言时间、是否跨层。比较时以合并完成时的层级为准。最近时间跨节点并列时保留比较字段，父节点留空。未参与本次比较时三列均空。 |
+| `nearest_reconnected` | 统一时间比较前已有父节点但层级未知，本轮因上游接通而恢复层级时为真。 |
 
 ## 字段草案与映射规则
 
