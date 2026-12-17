@@ -343,12 +343,15 @@ def _match_known_depth(
     _merge_same_parent(rows, nodes, refresh_only=True)
 
 
-def resolve_thread(group: list[Row], nodes: dict[str, Row]) -> dict[str, Row]:
+def resolve_thread(
+    group: list[Row], nodes: dict[str, Row], *, initial_reply: str | None = None
+) -> dict[str, Row]:
     """Extend the one-pass audit without mutating it or replacing any existing edge."""
 
-    def order(row: Row) -> tuple[bool, datetime, str]:
+    def order(row: Row) -> tuple[bool, datetime, bool, str]:
         rid = row["record_id"]
-        return row["level"] != "root", nodes[rid]["time"] or datetime.max, rid
+        # A reviewed edge fixes the dependency order within a timestamp, never the IDs.
+        return row["level"] != "root", nodes[rid]["time"] or datetime.max, rid == initial_reply, rid
 
     rows = {}
     for original in sorted(group, key=order):
@@ -357,20 +360,29 @@ def resolve_thread(group: list[Row], nodes: dict[str, Row]) -> dict[str, Row]:
         row["depth_round"] = 0 if row["tree_depth"] is not None else None
         rows[row["record_id"]] = row
 
+    def mark_round(step: int) -> None:
+        for row in rows.values():
+            if row["link_round"] is None and row["parent_node_id"]:
+                row["link_round"] = step
+            if row["depth_round"] is None and row["tree_depth"] is not None:
+                row["depth_round"] = step
+
+    step = 0
+    if initial_reply is not None:
+        # Apply the supplied parent members and propagate existing paths before C resumes.
+        step = 1
+        _merge_same_parent(rows, nodes, refresh_only=True)
+        mark_round(step)
+
     # Threads are independent. A successful round consumes at least one pending reply.
     pending = [r for r in rows.values() if r["state"] == "multiple" and not r["parent_node_id"]]
-    step = 0
     while pending:
         step += 1
         _match_known_depth(rows, nodes, include_single_node=True)
         remaining = [r for r in pending if not r["parent_node_id"]]
         if len(remaining) == len(pending):
             break
-        for row in rows.values():
-            if row["link_round"] is None and row["parent_node_id"]:
-                row["link_round"] = step
-            if row["depth_round"] is None and row["tree_depth"] is not None:
-                row["depth_round"] = step
+        mark_round(step)
         pending = remaining
     return rows
 

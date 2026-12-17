@@ -141,3 +141,43 @@ uv run --locked python scripts/targets/place_root_author.py --run-id a3_under_ro
 [入口](targets/place_root_author.py)通过 `--self-reply-run-id` 读取已核验的 A2 批次。A1、A2、A3 的输入参数互斥。复跑时另取新 `--run-id`。[A3 处理逻辑](../src/opinion_morality/root_author.py)只对上次因作者 ID 缺漏暂缓的回复按同根、同被回复作者 ID 分组，保留匿名发言和既有父链。内部 Python 调用使用 `step=Step.A1`、`step=Step.A2` 或 `step=Step.A3`，此前的 `self_reply=True` 对应 `step=Step.A2`。
 
 新批次的[三张表](../docs/data_dictionary.md#唐山-a3-缺失目标占位)整体替换 A2 结果。核对同批 `00_prepare/a3_under_root.json`、`logs/a3_under_root.json` 以及[主表来源和可能重复表示的路径](../outputs/runs/ts/a3_under_root_20261217/00_prepare/a3_under_root.md)。
+
+## 唐山 B 类单例补入缺失评论
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id b_review_95641_20261217 --a3-run-id a3_under_root_20261217 --reviewed-case ts:root:95641 ts:reply:95641
+```
+
+[入口](targets/place_root_author.py)通过 `--a3-run-id` 读取已核验的 A3 批次，须用 `--reviewed-case` 指定一对已审的根和回复 ID。复跑更换 `--run-id`。本例仅在根下补一个缺失节点，目标作者后来的发言保留原关系。没有为其他 B 类指定接入位置。
+
+用 `data/processed/ts/b_review_95641_20261217/` 下的[三表](../docs/data_dictionary.md#唐山-b-类单例补入缺失评论)整体替换 A3 结果。核对同批 `00_prepare/b_reviewed.json`、`logs/b_reviewed.json` 和[逐层结果](../outputs/runs/ts/b_review_95641_20261217/00_prepare/b_reviewed.md)。
+
+## 唐山 B 类缺失评论统一接根
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id b_under_root_20261217 --b-reviewed-run-id b_review_95641_20261217
+```
+
+[入口](targets/place_root_author.py)通过 `--b-reviewed-run-id` 读取已核验的 B 类首例批次。保留首例，处理剩余无父、未定层的 `later_only`。先核对同根目标作者的其他回复均晚于焦点，再按根与目标作者共用一个根下占位。已有父关系和真实发言成员保持不变。复跑更换 `--run-id`。
+
+用 `data/processed/ts/b_under_root_20261217/` 下的[三表](../docs/data_dictionary.md#唐山-b-类缺失评论统一接根)整体替换上批。核对 `00_prepare/b_under_root.json`、`logs/b_under_root.json` 及[逐组主表行号和下游](../outputs/runs/ts/b_under_root_20261217/00_prepare/b_under_root.md)。
+
+## 唐山 C 类沿用时间就近
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id c_nearest_20261217 --b-under-root-run-id b_under_root_20261217
+```
+
+[入口](targets/place_root_author.py)通过 `--b-under-root-run-id` 读取已核验的 B 类全批，复跑需更换 `--run-id`。在[占位处理后的树上](../src/opinion_morality/c_nearest.py)调用[原有多轮建树逻辑](../src/opinion_morality/ts_context.py)，按轮初分组和已知层级判断未决多候选。保留已选父关系的发言证据，继续普通同父同作者归组。直接接到缺失占位的待审发言仍独立。
+
+用 `data/processed/ts/c_nearest_20261217/` 下的[三表](../docs/data_dictionary.md#唐山-c-类沿用时间就近)整体替换 B 类批次。核对同批 `00_prepare/c_nearest.json`、`logs/c_nearest.json` 及[各轮增量和逐条父成员行号](../outputs/runs/ts/c_nearest_20261217/00_prepare/c_nearest.md)。
+
+## 唐山 D 类同秒唯一候选
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id d_same_time_20261217 --c-nearest-run-id c_nearest_20261217 --same-time-case ts:root:102678 ts:reply:102694 ts:reply:102692
+```
+
+[入口](targets/place_root_author.py)从已核验的 C 类批次读取三表。`--same-time-case` 依次指定审阅过的根、焦点回复和候选回复的记录 ID，仅允许一组。复跑需更换 `--run-id`。[候选检查](../src/opinion_morality/c_nearest.py)通过后，第 1 轮接入该对并传递层级，随后在该树内恢复[多轮严格时间就近](../src/opinion_morality/ts_context.py)。已选父成员保持原样。
+
+结果见 `data/processed/ts/d_same_time_20261217/` 下的[三表](../docs/data_dictionary.md#唐山-d-类同秒唯一候选)。同批 [运行清单](../outputs/runs/ts/d_same_time_20261217/00_prepare/d_same_time.json)、[逐轮及逐条明细](../outputs/runs/ts/d_same_time_20261217/00_prepare/d_same_time.md)和[日志](../outputs/runs/ts/d_same_time_20261217/logs/d_same_time.json)记录参数、指纹和增量。

@@ -1,14 +1,16 @@
-"""Separate passes for root-author, self and unresolved targets in incomplete author lists."""
+"""Reviewed passes for the Tangshan comment-tree overlay."""
 
 # ruff: noqa: RUF001 -- Chinese punctuation in the local report.
 
 from collections import Counter, defaultdict
 from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
+from opinion_morality import c_nearest
 from opinion_morality.missing_authors import FILES, LABEL, _paths
 from opinion_morality.reviewed_tree import KEYS
 from opinion_morality.ts_context import Row
@@ -18,6 +20,50 @@ class Step(StrEnum):
     A1 = "root_author"
     A2 = "self_reply"
     A3 = "a3_under_root"
+    B_CASE = "b_reviewed"
+    B_ROOT = "b_under_root"
+    C = "c_nearest"
+    D = "d_same_time"
+
+
+class ReviewedCase(NamedTuple):
+    root: str
+    reply: str
+
+
+class SameTimeCase(NamedTuple):
+    root: str
+    reply: str
+    parent: str
+
+
+def validate_case(step: Step, case: ReviewedCase | SameTimeCase | None) -> None:
+    if step == Step.D:
+        if not isinstance(case, SameTimeCase) or not case.parent:
+            raise ValueError("D requires one reviewed root, reply and same-time parent")
+    elif (step == Step.B_CASE) != (case is not None) or isinstance(case, SameTimeCase):
+        raise ValueError("Only the B case step requires a reviewed root and reply")
+
+
+def _check_later_only(focus: Row, turns: list[Row]) -> None:
+    """Recheck the original candidate pool: other replies, excluding the root and focus."""
+    target = focus["reply_to_author_id"]
+    when = focus["created_time"]
+    matches = [
+        r for r in turns if r["level"] == "reply" and r is not focus and r["author_id"] == target
+    ]
+    if (
+        focus["level"] != "reply"
+        or focus["state"] != "later_only"
+        or focus["parent_node_id"] is not None
+        or focus["tree_depth"] is not None
+        or not target
+        or not target.strip()
+        or not matches
+        or when is None
+        or any(r["created_time"] is None or r["created_time"] <= when for r in matches)
+    ):
+        raise ValueError("Expected an unresolved reply to a strictly later author")
 
 
 def _nearest(focus: Row, turns: list[Row]) -> Row | None:
@@ -58,9 +104,17 @@ def _eligible(turns: list[Row], root_author: str | None, step: Step) -> list[Row
     return eligible
 
 
-def place(entry: Row, turns: list[Row], nodes: list[Row], *, step: Step = Step.A1) -> int:
+def place(
+    entry: Row,
+    turns: list[Row],
+    nodes: list[Row],
+    *,
+    step: Step = Step.A1,
+    case: ReviewedCase | SameTimeCase | None = None,
+) -> int:
     """Update a single discussion in memory. Other parent choices stay fixed."""
     root = entry["root_record_id"]
+    validate_case(step, case)
     rows = {r["record_id"]: r for r in turns}
     by_node = {n["node_id"]: n for n in nodes}
     if (
@@ -93,18 +147,55 @@ def place(entry: Row, turns: list[Row], nodes: list[Row], *, step: Step = Step.A
             r["a1_anchor_record_id"] = None
         if step == Step.A3:
             r["depends_on_a3"] = False
-    eligible = _eligible(turns, rows[root]["author_id"], step)
+    if step == Step.C:
+        return c_nearest.connect(entry, turns, nodes)
+    if isinstance(case, SameTimeCase):
+        if root != case.root:
+            return 0
+        return c_nearest.connect(entry, turns, nodes, same_time=(case.reply, case.parent))
+    if case is not None:
+        if root != case.root:
+            return 0
+        if case.reply not in rows:
+            raise ValueError("Reviewed reply missing from selected tree")
+        focus = rows[case.reply]
+        if focus["reply_to_author_id"] in (rows[root]["author_id"], focus["author_id"]):
+            raise ValueError("The reviewed example requires a distinct target")
+        eligible = [focus]
+    elif step == Step.B_ROOT:
+        eligible = [
+            r
+            for r in turns
+            if r["state"] == "later_only"
+            and r["tree_depth"] is None
+            and r["parent_node_id"] is None
+        ]
+    else:
+        eligible = _eligible(turns, rows[root]["author_id"], step)
     groups: dict[str, list[Row]] = defaultdict(list)
     for r in eligible:
-        # This function handles one root. Only A3 shares support across replies.
-        key = r["reply_to_author_id"] if step == Step.A3 else r["record_id"]
+        if step in (Step.B_CASE, Step.B_ROOT):
+            _check_later_only(r, turns)
+        key = r["reply_to_author_id"] if step in (Step.A3, Step.B_ROOT) else r["record_id"]
         groups[key].append(r)
+    if step == Step.B_ROOT and any(
+        n["is_inferred_missing"] and n["author_id"] in groups for n in nodes
+    ):
+        raise ValueError("Target already has a missing node in this tree")
     prefix, method = {
         Step.A1: ("missing-root", "inferred_root_author_nearest"),
         Step.A2: ("missing-self", "inferred_self_under_root"),
         Step.A3: ("missing-a3", "inferred_a3_under_root"),
+        Step.B_CASE: ("missing-b", "reviewed_later_only_under_root"),
+        Step.B_ROOT: ("missing-b", "inferred_later_only_under_root"),
     }[step]
-    action = "incomplete_authors" if step == Step.A3 else "author_present"
+    action = {
+        Step.A1: "author_present",
+        Step.A2: "author_present",
+        Step.A3: "incomplete_authors",
+        Step.B_CASE: None,
+        Step.B_ROOT: None,
+    }[step]
     added: set[str] = set()
     attached = 0
     for group in groups.values():
@@ -126,6 +217,7 @@ def place(entry: Row, turns: list[Row], nodes: list[Row], *, step: Step = Step.A
             is_inferred_missing=True,
         )
         added.add(missing)
+        writers = Counter(r["author_id"] for r in group if r["author_id"])
         for r in group:
             child = by_node[r["node_id"]]
             if (
@@ -138,6 +230,8 @@ def place(entry: Row, turns: list[Row], nodes: list[Row], *, step: Step = Step.A
             r.update(parent_node_id=missing, tree_method=method, missing_action=step.value)
             if step == Step.A1:
                 r["a1_anchor_record_id"] = anchor["record_id"]
+            if step == Step.B_ROOT:
+                r["merge_review"] = writers[r["author_id"]] > 1
             attached += 1
     if not added:
         return len(eligible)
@@ -170,10 +264,18 @@ def place(entry: Row, turns: list[Row], nodes: list[Row], *, step: Step = Step.A
     )
     if step == Step.A3:
         entry["deferred"] = sum(r["missing_action"] == "incomplete_authors" for r in turns)
+    if step == Step.B_ROOT:
+        entry["merge_review"] = sum(r["merge_review"] for r in turns)
     return len(eligible)
 
 
-def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
+def export(
+    source: Path,
+    folder: Path,
+    *,
+    step: Step = Step.A1,
+    case: ReviewedCase | SameTimeCase | None = None,
+) -> Row:
     """Retain the whole source overlay, including unchanged discussions and prior diagnostics."""
     tables = [pq.read_table(source / name) for name in FILES]
     index, comments, nodes = [t.to_pylist() for t in tables]
@@ -190,7 +292,12 @@ def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
         or roots != trees.keys()
         or len({r["record_id"] for r in comments}) != len(comments)
         or ("a1_anchor_record_id" in tables[1].column_names) != (step != Step.A1)
-        or "depends_on_a3" in tables[1].column_names
+        or ("depends_on_a3" in tables[1].column_names)
+        != (step in (Step.B_CASE, Step.B_ROOT, Step.C, Step.D))
+        or any((k in tables[1].column_names) != (step == Step.D) for k in c_nearest.C_ROUNDS)
+        or any(k in tables[1].column_names for k in c_nearest.D_ROUNDS)
+        or (step == Step.B_ROOT and sum(r["missing_action"] == Step.B_CASE for r in comments) != 1)
+        or (case is not None and case.root not in roots)
         or any(r["missing_action"] == step.value for r in comments)
     ):
         raise ValueError("Invalid prior overlay")
@@ -199,21 +306,32 @@ def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
     for entry in index:
         k = entry["root_record_id"]
         old = entry["inferred_nodes"]
-        eligible += place(entry, groups[k], trees[k], step=step)
+        eligible += place(entry, groups[k], trees[k], step=step, case=case)
         output_nodes.extend(trees[k])
         if entry["inferred_nodes"] > old:
             touched += 1
             linked += entry["unplaced"] == 0
     direct = [r for r in comments if r["missing_action"] == step.value]
     ids = {r["record_id"] for r in direct}
+    if step == Step.B_CASE and (case is None or ids != {case.reply} or touched != 1):
+        raise ValueError("Expected exactly one reviewed B placement")
     added = (
         len({(r["root_record_id"], r["reply_to_author_id"]) for r in direct})
-        if step == Step.A3
+        if step in (Step.A3, Step.B_ROOT)
         else len(direct)
     )
-    if len(output_nodes) != len(nodes) + added or len({n["node_id"] for n in output_nodes}) != len(
-        output_nodes
-    ):
+    if step in (Step.C, Step.D):
+        if (
+            Counter(i for n in output_nodes for i in n["member_ids"])
+            != Counter(r["record_id"] for r in comments)
+            or {n["node_id"] for n in output_nodes if n["is_inferred_missing"]}
+            != {n["node_id"] for n in nodes if n["is_inferred_missing"]}
+            or len(output_nodes) > len(nodes)
+        ):
+            raise ValueError("Unexpected change in members or missing nodes")
+    elif len(output_nodes) != len(nodes) + added:
+        raise ValueError("Invalid placeholder count")
+    if len({n["node_id"] for n in output_nodes}) != len(output_nodes):
         raise ValueError("Invalid placeholder count or node collision")
     unplaced = sum(i["unplaced"] for i in index)
     if unplaced != sum(r["tree_depth"] is None for r in comments):
@@ -223,6 +341,9 @@ def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
         schemas[1] = schemas[1].append(pa.field("a1_anchor_record_id", pa.string()))
     elif step == Step.A3:
         schemas[1] = schemas[1].append(pa.field("depends_on_a3", pa.bool_()))
+    elif step in (Step.C, Step.D):
+        for field in c_nearest.C_ROUNDS if step == Step.C else c_nearest.D_ROUNDS:
+            schemas[1] = schemas[1].append(pa.field(field, pa.int64()))
     for name, items, schema in zip(FILES, (index, comments, output_nodes), schemas, strict=True):
         t = pa.Table.from_pylist(items, schema=schema)
         path = folder / name
@@ -231,6 +352,19 @@ def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
         if not pq.read_table(path).equals(t):
             raise ValueError(f"Readback mismatch for {name}")
     gained = sum(tables[0]["unplaced"].to_pylist()) - unplaced
+    if step in (Step.C, Step.D):
+        result = c_nearest.counts(
+            index, comments, eligible, len(nodes), reviewed_root=case.root if case else None
+        )
+        if gained != result["direct_placed"] + result["downstream"]:
+            raise ValueError("Time-based depth count mismatch")
+        if isinstance(case, SameTimeCase):
+            if result["by_method"].get(c_nearest.SAME_TIME) != 1 or result["new_trees"] != 1:
+                raise ValueError("Expected exactly one reviewed D placement")
+            result.update(
+                reviewed_root=case.root, reviewed_reply=case.reply, reviewed_parent=case.parent
+            )
+        return result
     stats = dict(
         trees=len(index),
         real_comments=len(comments),
@@ -252,7 +386,166 @@ def export(source: Path, folder: Path, *, step: Step = Step.A1) -> Row:
     if step == Step.A1:
         stats["deferred_time"] = eligible - len(direct)
         stats["consecutive"] = sum(r["a1_anchor_record_id"] in ids for r in direct)
+    if step in (Step.B_CASE, Step.B_ROOT):
+        stats["remaining_b"] = sum(
+            r["state"] == "later_only" and r["tree_depth"] is None and r["parent_node_id"] is None
+            for r in comments
+        )
+    if case is not None:
+        stats.update(reviewed_root=case.root, reviewed_reply=case.reply)
+    if step == Step.B_ROOT:
+        stats["new_merge_review"] = sum(r["merge_review"] for r in direct)
+        stats["remaining_posts"] = len({i["contentId"] for i in index if i["unplaced"]})
+        if stats["remaining_b"] or stats["direct_placed"] != eligible:
+            raise ValueError("Incomplete later-only placement")
     return stats
+
+
+def b_report(folder: Path, stats: Row) -> str:
+    """Read the reviewed path back, keeping the later real turn distinct from the gap."""
+    root = stats["reviewed_root"]
+    filt = [("root_record_id", "=", root)]
+    turns = pq.read_table(folder / FILES[1], filters=filt).to_pylist()
+    nodes = pq.read_table(folder / FILES[2], filters=filt).to_pylist()
+    rows = {r["record_id"]: r for r in turns}
+    by_id = {n["node_id"]: n for n in nodes}
+    focus = rows[stats["reviewed_reply"]]
+    gap = by_id[focus["parent_node_id"]]
+    prefix = [root, gap["node_id"], focus["node_id"]]
+    affected = [r for r in turns if gap["node_id"] in (by_id[r["node_id"]]["path_node_ids"] or [])]
+    if (
+        not gap["is_inferred_missing"]
+        or gap["member_ids"]
+        or gap["supporting_record_ids"] != [focus["record_id"]]
+        or gap["author_id"] != focus["reply_to_author_id"]
+        or gap["parent_node_id"] != root
+        or focus["parent_member_ids"]
+        or by_id[focus["node_id"]]["path_node_ids"] != prefix
+        or len(affected) != 1 + stats["downstream"]
+        or any(not r["depends_on_missing"] for r in affected)
+    ):
+        raise ValueError("Reviewed B path mismatch")
+    lines = [
+        "# 唐山打人事件 · B 类单例补入缺失评论",
+        "",
+        f"仅处理根 `{root}` 下的 `{focus['record_id']}`。新增 1 个结构占位，"
+        f"另有 {stats['downstream']} 条回复沿原父链定层。"
+        f"全批仍有 {stats['remaining_trees']} 棵树、{stats['unplaced']:,} 条未定层回复，"
+        f"其中 B 类 {stats['remaining_b']} 条。",
+        "",
+        "【缺失评论】的作者取自焦点的被回复作者 ID。接在根下是本例的推定。"
+        "不补写时间或正文，不能据此确定删除事实。表内编号沿用主表行号，根深度为 0。",
+        "",
+        "| 深度 | 发言 | 作者 | 时间 | 直接父节点 |",
+        "| ---: | --- | --- | --- | --- |",
+    ]
+    names: dict[str, str] = {}
+    labels = {
+        n["node_id"]: "、".join(str(rows[i]["excel_row"]) for i in n["member_ids"]) or LABEL
+        for n in nodes
+    }
+    labels[root] = f"根 {rows[root]['excel_row']}"
+    for n in nodes:
+        author = "未知"
+        if n["author_id"]:
+            alias = "甲乙"[len(names)] if len(names) < 2 else f"作者{len(names) + 1}"
+            author = names.setdefault(n["author_id"], alias)
+        parent = labels.get(n["parent_node_id"], "—")
+        for i in n["member_ids"] or [None]:
+            text = labels[n["node_id"]] if not i or i == root else str(rows[i]["excel_row"])
+            time = rows[i]["created_time"] if i else "未知"
+            depth = n["tree_depth"] if n["tree_depth"] is not None else "未定"
+            lines.append(f"| {depth} | {text} | {author} | {time} | {parent} |")
+    return "\n".join(lines) + "\n"
+
+
+def b_root_report(folder: Path, stats: Row) -> str:
+    """Check the grouped B paths from disk and list the rows supporting each new gap."""
+    cols = [
+        "record_id",
+        "root_record_id",
+        "node_id",
+        "parent_node_id",
+        "parent_member_ids",
+        "state",
+        "missing_action",
+        "author_id",
+        "reply_to_author_id",
+        "tree_depth",
+        "depends_on_missing",
+        "merge_review",
+        "excel_row",
+    ]
+    turns = pq.read_table(folder / FILES[1], columns=cols).to_pylist()
+    nodes = {n["node_id"]: n for n in pq.read_table(folder / FILES[2]).to_pylist()}
+    rows = {r["record_id"]: r for r in turns}
+    index = {e["root_record_id"]: e for e in pq.read_table(folder / FILES[0]).to_pylist()}
+    groups: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    descendants: dict[str, list[Row]] = defaultdict(list)
+    for r in turns:
+        path = nodes[r["node_id"]]["path_node_ids"] or []
+        if r["missing_action"] == Step.B_ROOT:
+            if (
+                r["state"] != "later_only"
+                or path != [r["root_record_id"], r["parent_node_id"], r["node_id"]]
+                or r["tree_depth"] != 2
+                or r["parent_member_ids"]
+                or not r["depends_on_missing"]
+            ):
+                raise ValueError("Invalid B placement path")
+            groups[r["root_record_id"], r["reply_to_author_id"]].append(r)
+        elif len(path) > 3 and path[1].startswith("missing-b:"):
+            descendants[path[1]].append(r)
+
+    lines = [
+        "# 唐山打人事件 · B 类缺失评论统一接根",
+        "",
+        f"在 {stats['new_trees']} 棵树中新增 {len(groups)} 个占位，"
+        f"{stats['direct_placed']} 条直接接入，另有 {stats['downstream']} 条沿原父链定层。"
+        f"本次接通 {stats['new_linked']} 棵树。此前审阅的首例保留一次，不计入本次增量。",
+        "",
+        f"剩余 {stats['remaining_trees']} 棵树涉及 {stats['remaining_posts']} 个原帖，"
+        f"共 {stats['unplaced']:,} 条回复未定层，其中 B 类 {stats['remaining_b']} 条。",
+        "",
+        "每行对应同根、同目标作者的一个【缺失评论】。表中用主表行号定位真实发言。"
+        "位置和共用关系均为推定，无法确认实际条数、正文、时间或删除原因。"
+        f"其中 {stats['new_merge_review']} 条来自同一作者对同一占位的多次回复，"
+        "保留各自节点并标记待复核。",
+        "",
+        "| 根行 | 直接接入 | 沿原父链定层 | 同作者多次回复 | 该树剩余未定层数 |",
+        "| ---: | --- | --- | --- | ---: |",
+    ]
+
+    def display(records: list[Row]) -> str:
+        return "、".join(str(i) for i in sorted(r["excel_row"] for r in records)) or "无"
+
+    downstream = 0
+    for (root, target), group in sorted(groups.items(), key=lambda x: x[1][0]["excel_row"]):
+        gap = group[0]["parent_node_id"]
+        n = nodes[gap]
+        if (
+            not n["is_inferred_missing"]
+            or n["member_ids"]
+            or n["author_id"] != target
+            or n["parent_node_id"] != root
+            or n["path_node_ids"] != [root, gap]
+            or n["supporting_record_ids"] != [r["record_id"] for r in group]
+            or any(r["parent_node_id"] != gap for r in group)
+        ):
+            raise ValueError("Invalid B group or supporting records")
+        downstream += len(descendants[gap])
+        flagged = [r for r in group if r["merge_review"]]
+        lines.append(
+            f"| {rows[root]['excel_row']} | {display(group)} | {display(descendants[gap])} | "
+            f"{display(flagged)} | {index[root]['unplaced']} |"
+        )
+    if (
+        len(groups) != stats["new_inferred"]
+        or sum(map(len, groups.values())) != stats["direct_placed"]
+        or downstream != stats["downstream"]
+    ):
+        raise ValueError("B count mismatch")
+    return "\n".join(lines) + "\n"
 
 
 def a3_report(folder: Path, stats: Row) -> str:

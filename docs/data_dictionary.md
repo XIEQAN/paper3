@@ -235,6 +235,39 @@
 - `comments.parquet` 直接接入的回复记 `missing_action=a3_under_root` 和 `tree_method=inferred_a3_under_root`，深度为 2，`parent_member_ids` 为空。新增布尔列 `depends_on_a3` 标识从根至该发言的路径经过 A3 占位，包含下游发言。下游保留原直接父节点和依据。保留基础诊断 `state`，按当前 `parent_node_id`、`tree_depth` 判定是否已接通。
 - `tree_index.parquet` 的 `inferred_nodes` 按结构节点计数，`direct` 按接入占位的真实回复计数，`downstream` 按沿已有关系定层的真实回复计数，三者均为累计数。`deferred` 记录仍因作者 ID 缺漏暂缓的回复数。[逐组报告](../outputs/runs/ts/a3_under_root_20261217/00_prepare/a3_under_root.md)列出同根更早的缺 ID 发言。其与目标是否相同未知，分析树深和分支数量时注意可能重复表示同一发言。
 
+### 唐山 B 类单例补入缺失评论
+
+[批次 `b_review_95641_20261217`](../scripts/README.md#唐山-b-类单例补入缺失评论)完整替换 A3 批次的 667 棵树。仅对 `ts:root:95641` 下的 `ts:reply:95641` 补入一个根下占位。其被回复作者在本树有更晚的真实发言，原发言与占位分别保留。该位置由本例审阅决定，不能确认缺失发言的内容、时间、实际父节点或删除原因。
+
+- `nodes.parquet` 中新增的 `missing-b:` 节点以被回复作者 ID 作为 `author_id`，`is_inferred_missing=true`，`member_ids` 为空，`supporting_record_ids` 仅含焦点回复 ID。它只参与结构，不作为文本或真实发言计数。
+- `comments.parquet` 的焦点保留 `state=later_only`，记 `missing_action=b_reviewed`、`tree_method=reviewed_later_only_under_root`，`parent_member_ids` 为空。焦点和沿原父链定层的两条真实回复均标 `depends_on_missing=true`。统计剩余 B 类时筛选 `state=later_only` 且 `parent_node_id` 与 `tree_depth` 均为空的回复。
+- `tree_index.parquet` 计数沿用 A3 口径。`linked_with_missing` 表示借助结构占位后所有发言均可回根。见[本例逐层结果](../outputs/runs/ts/b_review_95641_20261217/00_prepare/b_reviewed.md)。
+
+### 唐山 B 类缺失评论统一接根
+
+[批次 `b_under_root_20261217`](../scripts/README.md#唐山-b-类缺失评论统一接根)完整替换首例批次的 667 棵原未完整树，已审首例仍保留一次。B 类按 `state=later_only` 且当前无父、未定层筛选。候选仅比较同根目标作者的其他真实回复，排除根与焦点本身，因此目标也可能是根作者或焦点本人。
+
+- `nodes.parquet` 每个 `(root_record_id, reply_to_author_id)` 组合共用一个 `missing-b:` 结构节点，直接接在根下，深度 1。其作者 ID 取被回复作者，`supporting_record_ids` 回指本组所有直接回复，`member_ids` 为空。同一作者在不同树中分别处理。占位不与后发真实节点合并，无正文、时间或标注资格。共用占位和接根均为结构假设，不能推断实际缺失条数及原因。
+- `comments.parquet` 本轮直接接入标记 `missing_action=b_under_root`、`tree_method=inferred_later_only_under_root`，深度 2，`parent_member_ids` 为空。首例保留 `b_reviewed`。已有下游不重选父节点，路径经过占位的真实发言统一标记 `depends_on_missing`。基于同一已知作者多次回复同一占位的情况，沿用 `merge_review` 标记，各条真实发言仍分别保留。基础诊断与当前接通状态分开使用。
+- `tree_index.parquet` 的 `direct`、`downstream`、`inferred_nodes` 和 `merge_review` 均为累计数。[逐组报告](../outputs/runs/ts/b_under_root_20261217/00_prepare/b_under_root.md)仅列本次新增占位，按根汇总时每棵树的剩余未定层数只计一次。
+
+### 唐山 C 类沿用时间就近
+
+[批次 `c_nearest_20261217`](../scripts/README.md#唐山-c-类沿用时间就近)以 `b_under_root_20261217` 为输入，覆盖原未完整的 667 棵树。按根替换，其他根仍取 `trees_complete_20261216`。基础诊断 `state=multiple` 包含已经接通的发言。统计剩余 C 类时还要同时限定 `parent_node_id` 和 `tree_depth` 为空。
+
+- 每轮以轮初节点、层级为准。同一根内，仅比较指定作者严格早于焦点的真实回复，排除根和焦点自身。多个节点的层级均已知时，取各节点合格成员中的最后发言时间，唯一最近者记 `tree_method=inferred_nearest_known`，跨节点并列暂缓。候选已归入同一节点时记 `inferred_same_parent`。不读正文做选择，不把结构占位当作发言。每轮后按原规则更新同一真实父节点下同一已知作者的分组与层级，直到无新增关系。
+- `comments.parquet` 新增 `c_link_round` 和 `c_depth_round`，从 1 起分别记录本批首次选定父节点和首次可回根的轮次，未在本批新增的对应项为空。只有后者有值的发言为本批沿既有父链定层的下游。原 `link_round`、`depth_round` 和 `base_*` 沿用历史记录。已有 `parent_member_ids` 不变，新选父节点只取决定当轮合格的更早成员，不补入后发成员。路径依赖标记 `depends_on_missing`、`depends_on_a3` 按当前路径更新。
+- `nodes.parquet` 保留所有真实记录的成员归属，普通同父分组可能改变节点 ID 和父节点 ID。跨批对照用 `record_id` 及 `parent_member_ids`。原占位的支持记录不变，直接回复同一占位的待审节点仍独立。节点数减少不代表删除评论。
+- `tree_index.parquet` 按本批更新 `nodes`、`unplaced`、`max_known_depth`、`tree_status`。其中 `direct` 和 `downstream` 仍记录先前 A/B 占位阶段的累计数。C 类增量单列在[运行清单](../outputs/runs/ts/c_nearest_20261217/00_prepare/c_nearest.json)和[轮次与来源明细](../outputs/runs/ts/c_nearest_20261217/00_prepare/c_nearest.md)。
+
+### 唐山 D 类同秒唯一候选
+
+[批次 `d_same_time_20261217`](../scripts/README.md#唐山-d-类同秒唯一候选)承接 C 批次，按根整体替换原未完整的 667 棵树。保留 `tree_index.parquet`、`comments.parquet`、`nodes.parquet` 三表。其他根仍读 `trees_complete_20261216`。
+
+- 仅 `ts:root:102678` 下的 `ts:reply:102694` 使用 `tree_method=inferred_unique_same_time`。非空目标作者在同根其他回复中没有严格更早或时间未知的发言，唯一同秒回复 `ts:reply:102692` 已有层级。将其作为唯一 `parent_member_ids` 成员，父节点取该成员所在节点。行号用于定位，时间原值完全保留。该关系为人工确认使用的结构推定，实际先后未知。
+- `state=uncertain_time`、`earlier_ids=[]`、`same_time=1` 保留原始诊断。以当前 `parent_node_id`、`tree_depth` 判断是否已接入。若需识别路径是否经过同秒推定，可检查节点的 `path_node_ids` 是否包含该焦点的 `node_id`。
+- 发言表新增 `d_link_round` 和 `d_depth_round`，分别记录本批新增父关系、首次确定层级的轮次，未发生的项目为空。第 1 轮包括同秒关系及已有父链定层，后续仅在该树内继续 C 类严格更早候选、同父归组和层级传递。原有轮次、占位与诊断列保留。树索引的 `direct`、`downstream` 仍为 A/B 阶段口径，本次增量见[运行清单](../outputs/runs/ts/d_same_time_20261217/00_prepare/d_same_time.json)。
+
 ### 唐山标注上下文摸底
 
 [生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。
