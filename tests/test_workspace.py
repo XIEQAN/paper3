@@ -132,6 +132,23 @@ def test_verify_sources(project: Path) -> None:
         verify_sources(project)
 
 
+def test_excel_owner_file_only_for_a_listed_workbook(project: Path) -> None:
+    book = project / "data/raw/ts/book.xlsx"
+    book.parent.mkdir(parents=True)
+    book.write_bytes(b"example")
+    (project / SOURCES).write_text(f"{sha256(book)}  data/raw/ts/book.xlsx\n", encoding="utf-8")
+    lock = book.with_name("~$book.xlsx")
+    lock.write_bytes(b"x" * 165)
+    verify_sources(project)
+    lock.write_bytes(b"x" * 4096)
+    with pytest.raises(ValueError, match="mismatch"):
+        verify_sources(project)
+    lock.unlink()
+    book.with_name("~$unlisted.xlsx").write_bytes(b"x" * 165)
+    with pytest.raises(ValueError, match="mismatch"):
+        verify_sources(project)
+
+
 def test_layout_cli(project: Path) -> None:
     script = project / "scripts/workspace.py"
     script.parent.mkdir()

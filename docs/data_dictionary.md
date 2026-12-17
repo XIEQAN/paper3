@@ -190,6 +190,13 @@
 - `link_round` 和 `depth_round` 分别记录采用父节点与首次可定层的轮次。0 为输入批次已知，空值表示对应关系或层级未建立。根的层级为 0，父节点及关联轮次留空。
 - `created_time` 为发言本身的时间。 `source_file`、`sheet`、`excel_row` 指根的代表行或回复在主表的第一处记录。所有出现位置仍按 `record_id` 回查清单固定的 `root_sources.parquet`、`reply_sources.parquet`。合并与排序只用于结构和展示。完整度不衡量平台原始回复关系的正确率。
 
+### 唐山已审单树补入推定节点
+
+批次 `review_a_41589_20261216` 是[单树审阅结果](../scripts/README.md#唐山已审单树补入推定节点)。只覆盖 `ts:root:41589`，与基础批次按根记录 ID 对照。汇总时以该树替换原树的相应关系，不重复追加真实发言，单列有推定节点的树。
+
+- `reviewed_nodes.parquet` 沿用节点表字段。X 的 `is_inferred_missing=true`，`author_id` 来自被回复作者 ID，`supporting_record_ids` 指向提供线索的两条真实回复，`member_ids` 为空。X 仅作结构节点，没有发言 ID、原文、清洗文、时间或原文坐标。节点排列不代表 X 的实际发言时间。
+- `reviewed_comments.parquet` 仅含真实发言。 `tree_status=reviewed_with_missing`，`base_tree_depth` 和 `base_tree_status` 记录基础批次层级和状态，`depends_on_missing` 标识路径经过 X 的发言。C2、C3 的 `tree_method=reviewed_missing_parent`，父节点指向 X，`parent_member_ids` 仍为空。候选、`state` 和轮次字段保留基础批次诊断，不用指向 X 的回复替代 X 的正文。
+
 ### 唐山标注上下文摸底
 
 [生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。

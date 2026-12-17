@@ -28,11 +28,21 @@ def verify_sources(root: Path) -> None:
         if name in expected or not re.fullmatch("[a-f0-9]{64}", digest):
             raise ValueError(f"Invalid manifest entry: {name}")
         expected[name] = digest
-    actual = {
-        path.relative_to(root).as_posix(): sha256(path)
-        for path in (root / "data/raw").rglob("*")
-        if path.is_file() and path.suffix.lower() == ".xlsx"
-    }
+    actual = {}
+    for path in (root / "data/raw").rglob("*"):
+        if not path.is_file() or path.suffix.lower() != ".xlsx":
+            continue
+        relative = path.relative_to(root)
+        name = relative.as_posix()
+        # Excel holds its small owner file open. Never skip a manifest entry.
+        if (
+            name not in expected
+            and path.name.startswith("~$")
+            and relative.with_name(path.name[2:]).as_posix() in expected
+            and path.stat().st_size == 165
+        ):
+            continue
+        actual[name] = sha256(path)
     changes = sorted(
         name for name in expected.keys() | actual.keys() if actual.get(name) != expected.get(name)
     )

@@ -91,3 +91,15 @@ uv run --locked python scripts/targets/build_ts_trees.py --run-id trees_complete
 - [建树入口](targets/build_ts_trees.py)调用[匹配规则](../src/opinion_morality/ts_context.py)和[整树核验与输出](../src/opinion_morality/comment_trees.py)。输入路径、代表行和主表约定适用于唐山。其他事件需先核实列、根键、来源坐标和时间字段。
 - `data/processed/ts/<新批次名>/` 下 `tree_index.parquet`、`all_links.parquet` 保留所有根和发言。 `complete_nodes.parquet` 与 `complete_comments.parquet` 只含完整树。见[字段和连接方式](../docs/data_dictionary.md#唐山完整评论树)。
 - `outputs/runs/ts/<新批次名>/00_prepare/` 下 `trees.md` 为逐轮对账，`trees.json` 为含哈希的运行清单，`trees.html` 支持离线搜索完整树和查看原文，仅用于本地审阅。状态日志在同批 `logs/trees.json`。
+
+## 唐山已审单树补入推定节点
+
+本例运行命令如下，复跑须换用新批次名。
+
+```powershell
+uv run --locked python scripts/targets/review_missing_parent.py --run-id review_a_41589_20261216 --tree-run-id trees_complete_20261216 --root-id ts:root:41589 --reply-ids ts:reply:41589 ts:reply:41590
+```
+
+[处理入口](targets/review_missing_parent.py)读取已核验的树批次及其清洗表。[单树处理逻辑](../src/opinion_morality/reviewed_tree.py)仅应用明确列出的已审决定，限定同一根、同一非空目标作者且该作者在树内无发言。未列出的断点、需再合并的节点或原有层级冲突会中止本例输出。此入口不批量推定其他根讨论。
+
+在 `data/processed/ts/<新批次名>/` 输出[该树发言与节点](../docs/data_dictionary.md#唐山已审单树补入推定节点)，同批 `00_prepare/review.md` 列出节点和路径，`review.json` 保存参数、数量和哈希，`logs/review.json` 保存状态。
