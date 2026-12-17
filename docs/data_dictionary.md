@@ -210,6 +210,31 @@
 - `tree_status` 取 `linked_with_missing`、`partial_with_missing`、`reviewed_with_missing`，分别表示本次占位后全部接通、仍有断点、沿用已审单树。其他树保留 `partial` 或 `unlinked`。
 - `missing_action` 只标记原先未选父节点的 `no_match` 回复。`attached` 为本次新接入，`reviewed` 为已审接入，`author_present` 表示全树含该作者，`incomplete_authors` 表示未见目标但有作者 ID 缺漏。表内清洗文本占位标志 `is_placeholder` 与结构占位分开。结构占位不参与评论计数、语义标注或父正文取证。
 
+### 唐山 A1 根作者缺失回复
+
+[批次 `root_author_20261216`](../scripts/README.md#唐山-a1-根作者缺失回复)基于 `missing_authors_20261216`。按根替换基础建树的 667 棵原未完整树，旧占位及已审例都已包含在内。原始 `state`、`base_*` 及候选信息仍取前述基础建树口径。使用当前的 `parent_node_id`、`tree_depth` 和 `tree_status` 判断是否已接通。常规完整树及无回复根仍取基础批次。
+
+- A1 限尚未定层、无父且 `state=no_match` 的真实回复，非空目标 ID 仅匹配同树根作者。以每条回复 C3 自身的时间选同树严格更早的最近真实发言，不要求前序作者与 C3 相同。先查发言，再取其所在节点。树内时间缺失、与 C3 同刻、最近时间并列或无前序时暂不处理。
+- `comments.parquet` 新增文本字段 `a1_anchor_record_id`，指向所选前序真实发言。C3 的 `missing_action=root_author`、`tree_method=inferred_root_author_nearest`，其直接父节点为根作者的结构占位，`parent_member_ids` 为空。前序真实发言与 C3 之间隔着占位，不能拿前序正文代替缺失正文。其他发言新字段为空。沿占位回根的真实发言均标记 `depends_on_missing`。
+- `nodes.parquet` 每条处理的 C3 对应一个 `missing-root:` 开头的结构节点，作者 ID 为根作者，`supporting_record_ids` 只含该 C3，真实成员为空。其父节点取前序发言的 `node_id`。此前序也可能是另一条 A1，逐条接入会增加推定深度。占位数不代表实际删除或缺失条数。
+- `tree_index.parquet` 的 `inferred_nodes`、`direct` 和 `downstream` 分别为各轮累计占位、直接接入占位和沿父链定层的数量。`deferred` 沿用上批作者信息不完整的口径。本轮增量单列在[运行清单](../outputs/runs/ts/root_author_20261216/00_prepare/root_author.json)，[调阅表](../outputs/runs/ts/root_author_20261216/00_prepare/root_author.md)列出前序与 C3 的主表行号和时间。
+
+### 唐山 A2 自身缺失发言
+
+[批次 `self_reply_20261216`](../scripts/README.md#唐山-a2-自身缺失发言)读取 `root_author_20261216` 并沿用三表结构。用本批完整替换原未完整的 667 棵树，其他根仍取基础批次。仅处理未定层、无父、`state=no_match`、作者与目标 ID 相同且非空、同根仅有这一条该作者真实发言的回复。
+
+- `comments.parquet` 中 A2 的 `missing_action=self_reply`、`tree_method=inferred_self_under_root`、`depends_on_missing=true`，`parent_member_ids` 为空。原始目标 ID 和诊断保留，`a1_anchor_record_id` 仍为空。既有 A1 的时间选择不变。
+- `nodes.parquet` 的路径为根（深度 0）→ 本人【缺失评论】（深度 1）→ 本人真实回复（深度 2）。占位 ID 以 `missing-self:` 开头，`is_inferred_missing=true`，`member_ids` 为空，`supporting_record_ids` 仅含该回复 ID。不赋予占位正文或时间。位置是研究推定，无法核实原始发言及删除原因。
+- `tree_index.parquet` 仍按累计口径计数。`unplaced` 保留其他断点。见[逐条主表行号和剩余数量](../outputs/runs/ts/self_reply_20261216/00_prepare/self_reply.md)。
+
+### 唐山 A3 缺失目标占位
+
+[批次 `a3_under_root_20261217`](../scripts/README.md#唐山-a3-缺失目标占位)读取 `self_reply_20261216`，整体替代其 667 棵树。其他根仍取基础建树结果，各批重叠的根不能重复追加。只处理无父、未定层、`state=no_match` 且上批 `missing_action=incomplete_authors` 的真实回复。要求目标 ID 非空、全树已知作者中无该 ID 且同根存在作者 ID 缺漏。
+
+- `nodes.parquet` 按 `root_record_id` 和 `reply_to_author_id` 分组，每组在根下建立一个 `missing-a3:` 开头的结构节点。其 `author_id` 取组内目标 ID，`is_inferred_missing=true`，`supporting_record_ids` 列出直接接入的真实回复，`member_ids` 为空。占位无正文、时间或真实发言成员。不推断匿名用户身份，也不改变原作者字段。
+- `comments.parquet` 直接接入的回复记 `missing_action=a3_under_root` 和 `tree_method=inferred_a3_under_root`，深度为 2，`parent_member_ids` 为空。新增布尔列 `depends_on_a3` 标识从根至该发言的路径经过 A3 占位，包含下游发言。下游保留原直接父节点和依据。保留基础诊断 `state`，按当前 `parent_node_id`、`tree_depth` 判定是否已接通。
+- `tree_index.parquet` 的 `inferred_nodes` 按结构节点计数，`direct` 按接入占位的真实回复计数，`downstream` 按沿已有关系定层的真实回复计数，三者均为累计数。`deferred` 记录仍因作者 ID 缺漏暂缓的回复数。[逐组报告](../outputs/runs/ts/a3_under_root_20261217/00_prepare/a3_under_root.md)列出同根更早的缺 ID 发言。其与目标是否相同未知，分析树深和分支数量时注意可能重复表示同一发言。
+
 ### 唐山标注上下文摸底
 
 [生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。

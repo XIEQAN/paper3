@@ -113,3 +113,31 @@ uv run --locked python scripts/targets/place_missing_authors.py --run-id missing
 [批量入口](targets/place_missing_authors.py)校验原件、基础建树和已审树的清单及哈希。复跑更换 `--run-id`。示例根须有结构占位，所选根的原文只写入本地报告。按[占位逻辑](../src/opinion_morality/missing_authors.py)为同根同一缺席作者建立一个无真实发言成员的节点，保留现有节点和已选父链。作者字段缺漏的讨论不新增推定。已审树的全部原字段需与已审结果一致。
 
 在 `data/processed/ts/<新批次名>/` 写入 [索引、发言和节点](../docs/data_dictionary.md#唐山缺失作者结构占位)。只覆盖基础索引中 `unplaced > 0` 的根，后续按根替换这些讨论。其余根和常规完整树的浏览页仍取基础批次。核验 `outputs/runs/ts/<新批次名>/00_prepare/placeholders.json` 和同批 `logs/placeholders.json` 的状态与输出指纹，见[本地实例](../outputs/runs/ts/missing_authors_20261216/00_prepare/placeholders.md)。
+
+## 唐山 A1 根作者缺失回复
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id root_author_20261216 --placeholder-run-id missing_authors_20261216
+```
+
+[入口](targets/place_root_author.py)核对原始文件和上批 `00_prepare/placeholders.json` 的输入、输出及哈希。复跑须另取新 `--run-id`。[处理逻辑](../src/opinion_morality/root_author.py)仅对目标作者 ID 只见于根评论的 A1 添加占位，按焦点发言时间选择同根最近前序真实发言的节点作为占位上级。
+
+`data/processed/ts/<新批次名>/` 的[三张表](../docs/data_dictionary.md#唐山-a1-根作者缺失回复)完整替代上次占位批次。按根替换，不追加。核对同批 `outputs/runs/ts/<新批次名>/00_prepare/root_author.json`、`logs/root_author.json` 和[逐条时间及主表行号](../outputs/runs/ts/root_author_20261216/00_prepare/root_author.md)。
+
+## 唐山 A2 自身缺失发言
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id self_reply_20261216 --root-author-run-id root_author_20261216
+```
+
+[同一入口](targets/place_root_author.py)通过 `--root-author-run-id` 读取已核验的 A1 批次，仅执行[本人缺失发言接根](../src/opinion_morality/root_author.py)。与 A1 使用的 `--placeholder-run-id` 互斥。复跑须另取新 `--run-id`。结果为新批次的[索引、发言和节点](../docs/data_dictionary.md#唐山-a2-自身缺失发言)，完整替代上批对应数据。核对同批 `00_prepare/self_reply.json`、`logs/self_reply.json` 及[四条接入结果](../outputs/runs/ts/self_reply_20261216/00_prepare/self_reply.md)。
+
+## 唐山 A3 缺失目标占位
+
+```powershell
+uv run --locked python scripts/targets/place_root_author.py --run-id a3_under_root_20261217 --self-reply-run-id self_reply_20261216
+```
+
+[入口](targets/place_root_author.py)通过 `--self-reply-run-id` 读取已核验的 A2 批次。A1、A2、A3 的输入参数互斥。复跑时另取新 `--run-id`。[A3 处理逻辑](../src/opinion_morality/root_author.py)只对上次因作者 ID 缺漏暂缓的回复按同根、同被回复作者 ID 分组，保留匿名发言和既有父链。内部 Python 调用使用 `step=Step.A1`、`step=Step.A2` 或 `step=Step.A3`，此前的 `self_reply=True` 对应 `step=Step.A2`。
+
+新批次的[三张表](../docs/data_dictionary.md#唐山-a3-缺失目标占位)整体替换 A2 结果。核对同批 `00_prepare/a3_under_root.json`、`logs/a3_under_root.json` 以及[主表来源和可能重复表示的路径](../outputs/runs/ts/a3_under_root_20261217/00_prepare/a3_under_root.md)。
