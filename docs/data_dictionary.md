@@ -197,6 +197,19 @@
 - `reviewed_nodes.parquet` 沿用节点表字段。X 的 `is_inferred_missing=true`，`author_id` 来自被回复作者 ID，`supporting_record_ids` 指向提供线索的两条真实回复，`member_ids` 为空。X 仅作结构节点，没有发言 ID、原文、清洗文、时间或原文坐标。节点排列不代表 X 的实际发言时间。
 - `reviewed_comments.parquet` 仅含真实发言。 `tree_status=reviewed_with_missing`，`base_tree_depth` 和 `base_tree_status` 记录基础批次层级和状态，`depends_on_missing` 标识路径经过 X 的发言。C2、C3 的 `tree_method=reviewed_missing_parent`，父节点指向 X，`parent_member_ids` 仍为空。候选、`state` 和轮次字段保留基础批次诊断，不用指向 X 的回复替代 X 的正文。
 
+### 唐山缺失作者结构占位
+
+[批次 `missing_authors_20261216`](../scripts/README.md#唐山缺失作者结构占位)只覆盖 `trees_complete_20261216` 的 667 棵未完整树。按 `root_record_id` 替换这部分关系。已审单树已含在内，禁止重复追加。每个缺失节点按同根及非空被回复作者 ID 确定，暂列在根下，深度 1。节点不对应可核实的单条发言，原文、时间、条数、实际层级和原因均未知。
+
+| 表 | 字段与用法 |
+| --- | --- |
+| `tree_index.parquet` | 每根一行，`base_nodes`、`base_unplaced`、`base_tree_status` 保存基础批次值。`nodes` 含占位，`inferred_nodes` 为其中占位数。`direct`、`downstream` 为直接接入及沿已有父链新增定层的回复数。`merge_review`、`deferred` 分别为待审合并和因树内作者 ID 缺漏暂缓的回复数。 |
+| `comments.parquet` | 每条真实发言一行。保留原文、清洗文、证据映射、来源和原诊断字段。以 `base_parent_node_id`、`base_tree_method`、`base_tree_depth`、`base_tree_status` 回查旧值。新接入的 `tree_method=inferred_missing_parent`，`parent_member_ids` 为空。`depends_on_missing` 标记路径经过占位，`merge_review` 标记同一作者多次回复同一缺失作者，原节点仍分别保留。 |
+| `nodes.parquet` | `is_inferred_missing=true` 时 `display_label` 为「【缺失评论】」，`author_id` 来自被回复者，`member_ids` 为空，`supporting_record_ids` 回连提供该指向的真实回复。占位排在根下已知分支之前仅为展示。仍未接通的节点保留局部父关系，路径、顺序和深度为空。 |
+
+- `tree_status` 取 `linked_with_missing`、`partial_with_missing`、`reviewed_with_missing`，分别表示本次占位后全部接通、仍有断点、沿用已审单树。其他树保留 `partial` 或 `unlinked`。
+- `missing_action` 只标记原先未选父节点的 `no_match` 回复。`attached` 为本次新接入，`reviewed` 为已审接入，`author_present` 表示全树含该作者，`incomplete_authors` 表示未见目标但有作者 ID 缺漏。表内清洗文本占位标志 `is_placeholder` 与结构占位分开。结构占位不参与评论计数、语义标注或父正文取证。
+
 ### 唐山标注上下文摸底
 
 [生成入口](../scripts/README.md#唐山标注上下文摸底)当前采用 `context_nearest_20261216`。`context_same_parent_20261216` 只执行到同父合并。 `context_branch_20261215` 只执行到同层分支匹配。`context.parquet` 含全量节点，按 `record_id` 回查清洗表、分层原文及来源坐标，按 `contentId` 连 `post_coverage.parquet`。所有关系 ID 只适用于这组输入版本。`context_first_20261215` 只执行到一级优先。`context_parent_20261215` 保留直接父记录推定，`context_reply_20261215` 只列唯一候选，未写入研究采用的父记录列。旧 `context_root_20261214` 允许非空 ID 匹配根评论。更早的 `context_20261214` 没有确定父记录列，曾将空被回复作者 ID 作为中断条件。

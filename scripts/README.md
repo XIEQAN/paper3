@@ -103,3 +103,13 @@ uv run --locked python scripts/targets/review_missing_parent.py --run-id review_
 [处理入口](targets/review_missing_parent.py)读取已核验的树批次及其清洗表。[单树处理逻辑](../src/opinion_morality/reviewed_tree.py)仅应用明确列出的已审决定，限定同一根、同一非空目标作者且该作者在树内无发言。未列出的断点、需再合并的节点或原有层级冲突会中止本例输出。此入口不批量推定其他根讨论。
 
 在 `data/processed/ts/<新批次名>/` 输出[该树发言与节点](../docs/data_dictionary.md#唐山已审单树补入推定节点)，同批 `00_prepare/review.md` 列出节点和路径，`review.json` 保存参数、数量和哈希，`logs/review.json` 保存状态。
+
+## 唐山缺失作者结构占位
+
+```powershell
+uv run --locked python scripts/targets/place_missing_authors.py --run-id missing_authors_20261216 --tree-run-id trees_complete_20261216 --review-run-id review_a_41589_20261216 --example-root ts:root:136532
+```
+
+[批量入口](targets/place_missing_authors.py)校验原件、基础建树和已审树的清单及哈希。复跑更换 `--run-id`。示例根须有结构占位，所选根的原文只写入本地报告。按[占位逻辑](../src/opinion_morality/missing_authors.py)为同根同一缺席作者建立一个无真实发言成员的节点，保留现有节点和已选父链。作者字段缺漏的讨论不新增推定。已审树的全部原字段需与已审结果一致。
+
+在 `data/processed/ts/<新批次名>/` 写入 [索引、发言和节点](../docs/data_dictionary.md#唐山缺失作者结构占位)。只覆盖基础索引中 `unplaced > 0` 的根，后续按根替换这些讨论。其余根和常规完整树的浏览页仍取基础批次。核验 `outputs/runs/ts/<新批次名>/00_prepare/placeholders.json` 和同批 `logs/placeholders.json` 的状态与输出指纹，见[本地实例](../outputs/runs/ts/missing_authors_20261216/00_prepare/placeholders.md)。
